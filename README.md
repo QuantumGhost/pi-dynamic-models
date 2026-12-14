@@ -87,15 +87,18 @@ For each discovered chat-capable model (non-chat entries such as `embedding`, `d
 
 Any `modelOverrides` or `compat` configured in `models.json` are automatically applied last by Pi's `composeModelProvider()`.
 
-## Manual Refresh Command
+## Manual Refresh & Fallback Inspection
 
-Because non-interactive commands such as `pi -p` and `pi --list-models` run offline using `models-store.json` (upstream Pi issue `#10623`), this plugin also registers a slash command:
+Because non-interactive commands such as `pi -p` and `pi --list-models` run offline using `models-store.json` (upstream Pi issue `#10623`), this plugin registers a slash command:
 
 ```text
 /models-refresh [provider-id ...]
+/models-refresh --fallbacks [provider-id ...]
 ```
 
-It triggers a forced network refresh (`allowNetwork: true, force: true`) through `ctx.modelRegistry.refresh()` and updates `models-store.json`.
+- `/models-refresh [provider-id ...]` triggers a forced network refresh (`allowNetwork: true, force: true`) through `ctx.modelRegistry.refresh()` and updates `models-store.json`.
+- `/models-refresh --fallbacks [provider-id ...]` is a read-only command that displays the full in-memory per-provider, per-model breakdown of any models whose `contextWindow`, `maxTokens`, `reasoning`, or `input` fell back to hardcoded defaults (neither returned by `/v1/models` nor matched in Pi's built-in catalog, and not covered by `modelOverrides` in `models.json`). Zero diagnostic files are written to disk. Missing `cost` defaults to `0` silently without warning.
+- When fallbacks occur, Pi shows one aggregated, deduplicated warning per provider (listing up to 3 model IDs plus `and N more`). Setting the missing fields in `modelOverrides` in `models.json` silences those warnings automatically.
 
 ## Development
 

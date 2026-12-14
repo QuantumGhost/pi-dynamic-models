@@ -41,6 +41,13 @@ export enum TemplatePartKind {
   Env = "env",
 }
 
+export enum FallbackMetadataField {
+  ContextWindow = "contextWindow",
+  MaxTokens = "maxTokens",
+  Reasoning = "reasoning",
+  Input = "input",
+}
+
 export const ACTIVE_THINKING_EFFORTS = [
   ThinkingEffort.Minimal,
   ThinkingEffort.Low,

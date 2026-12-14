@@ -3,9 +3,15 @@ import type { BuiltinCatalogIndex } from "./_builtin-catalog.js";
 import {
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_MAX_TOKENS,
+  FallbackMetadataField,
   InputModality,
   RemoteModelType,
 } from "./_enums.js";
+import {
+  buildProviderFallbackReport,
+  type ModelMetadataFallback,
+  type ProviderFallbackReport,
+} from "./_fallbacks.js";
 import { extractModelCost, ZERO_MODEL_COST } from "./_pricing.js";
 import type { RemoteModelEntry } from "./_remote-models-schema.js";
 import { deriveThinkingCapabilities } from "./_thinking.js";
@@ -30,6 +36,17 @@ export interface MapRemoteModelsOptions {
   readonly baseUrl: string;
   readonly api: Api;
   readonly builtinCatalog: BuiltinCatalogIndex;
+  readonly overriddenFieldsByModel?: Readonly<Record<string, readonly FallbackMetadataField[]>>;
+}
+
+export interface MappedRemoteModelResult {
+  readonly model: Model<Api>;
+  readonly fallbackFields: readonly FallbackMetadataField[];
+}
+
+export interface MappedRemoteModelsWithFallbacks {
+  readonly models: readonly Model<Api>[];
+  readonly fallbackReport?: ProviderFallbackReport;
 }
 
 function firstPositiveInteger(values: readonly (number | null | undefined)[]): number | undefined {
@@ -166,36 +183,43 @@ function isFreeModelId(id: string): boolean {
 }
 
 /**
- * Map a single remote `/v1/models` entry to a Pi `Model<Api>`.
- * Priority order: remote authoritative fields > Pi built-in catalog match > safe defaults.
- * Wire protocol (`api`) ALWAYS comes from provider-level configuration.
+ * Map a single remote `/v1/models` entry to a Pi `Model<Api>` and report which of the
+ * 4 tracked metadata fields (`contextWindow`, `maxTokens`, `reasoning`, `input`)
+ * fell back to hardcoded defaults (neither remote nor built-in catalog nor `modelOverrides`).
  */
-export function mapRemoteModelEntry(
+export function mapRemoteModelEntryWithFallbacks(
   entry: RemoteModelEntry,
   options: MapRemoteModelsOptions,
-): Model<Api> {
+): MappedRemoteModelResult {
   const preferredProvider = options.builtinCatalog.inferProviderFromBaseUrl(options.baseUrl);
   const builtin = options.builtinCatalog.findMatch(
     entry.id,
     collectCanonicalIds(entry),
     preferredProvider,
   );
+  const overrides = new Set(options.overriddenFieldsByModel?.[entry.id] ?? []);
+  const fallbackFields: FallbackMetadataField[] = [];
 
   const remoteName = entry.name?.trim() || entry.display_name?.trim();
   const name = remoteName || builtin?.name || entry.id;
 
-  const contextWindow =
-    firstPositiveInteger([
-      entry.top_provider?.context_length,
-      entry.context_window,
-      entry.context_length,
-      entry.max_context_length,
-      entry.limit?.context,
-      entry.max_input_tokens,
-      entry.limit?.input,
-    ]) ??
-    builtin?.contextWindow ??
-    DEFAULT_CONTEXT_WINDOW;
+  const remoteContextWindow = firstPositiveInteger([
+    entry.top_provider?.context_length,
+    entry.context_window,
+    entry.context_length,
+    entry.max_context_length,
+    entry.limit?.context,
+    entry.max_input_tokens,
+    entry.limit?.input,
+  ]);
+  if (
+    remoteContextWindow === undefined &&
+    builtin?.contextWindow === undefined &&
+    !overrides.has(FallbackMetadataField.ContextWindow)
+  ) {
+    fallbackFields.push(FallbackMetadataField.ContextWindow);
+  }
+  const contextWindow = remoteContextWindow ?? builtin?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
 
   const remoteMaxTokens = firstPositiveInteger([
     entry.top_provider?.max_completion_tokens,
@@ -205,10 +229,24 @@ export function mapRemoteModelEntry(
     entry.max_tokens,
     entry.limit?.output,
   ]);
+  if (
+    remoteMaxTokens === undefined &&
+    builtin?.maxTokens === undefined &&
+    !overrides.has(FallbackMetadataField.MaxTokens)
+  ) {
+    fallbackFields.push(FallbackMetadataField.MaxTokens);
+  }
   const rawMaxTokens = remoteMaxTokens ?? builtin?.maxTokens ?? DEFAULT_MAX_TOKENS;
   const maxTokens = Math.min(rawMaxTokens, contextWindow);
 
   const remoteInput = extractInputModalities(entry);
+  if (
+    remoteInput === undefined &&
+    builtin === undefined &&
+    !overrides.has(FallbackMetadataField.Input)
+  ) {
+    fallbackFields.push(FallbackMetadataField.Input);
+  }
   const input: ModelInputModality[] = remoteInput
     ? [...remoteInput]
     : builtin
@@ -216,6 +254,13 @@ export function mapRemoteModelEntry(
       : [InputModality.Text];
 
   const remoteThinking = deriveThinkingCapabilities(entry);
+  if (
+    remoteThinking.reasoning === undefined &&
+    builtin === undefined &&
+    !overrides.has(FallbackMetadataField.Reasoning)
+  ) {
+    fallbackFields.push(FallbackMetadataField.Reasoning);
+  }
   const reasoning = remoteThinking.reasoning ?? builtin?.reasoning ?? false;
   const thinkingLevelMap =
     remoteThinking.thinkingLevelMap ??
@@ -226,29 +271,46 @@ export function mapRemoteModelEntry(
     remoteCost ?? (isFreeModelId(entry.id) ? ZERO_MODEL_COST : (builtin?.cost ?? ZERO_MODEL_COST));
 
   return {
-    id: entry.id,
-    name,
-    api: options.api,
-    provider: options.providerId,
-    baseUrl: options.baseUrl,
-    reasoning,
-    ...(thinkingLevelMap !== undefined ? { thinkingLevelMap } : {}),
-    input,
-    cost,
-    contextWindow,
-    maxTokens,
+    model: {
+      id: entry.id,
+      name,
+      api: options.api,
+      provider: options.providerId,
+      baseUrl: options.baseUrl,
+      reasoning,
+      ...(thinkingLevelMap !== undefined ? { thinkingLevelMap } : {}),
+      input,
+      cost,
+      contextWindow,
+      maxTokens,
+    },
+    fallbackFields,
   };
 }
 
 /**
- * Filter, deduplicate, and map a list of remote `/v1/models` entries into Pi chat models.
+ * Map a single remote `/v1/models` entry to a Pi `Model<Api>`.
+ * Priority order: remote authoritative fields > Pi built-in catalog match > safe defaults.
+ * Wire protocol (`api`) ALWAYS comes from provider-level configuration.
  */
-export function mapRemoteModels(
+export function mapRemoteModelEntry(
+  entry: RemoteModelEntry,
+  options: MapRemoteModelsOptions,
+): Model<Api> {
+  return mapRemoteModelEntryWithFallbacks(entry, options).model;
+}
+
+/**
+ * Filter, deduplicate, and map a list of remote `/v1/models` entries into Pi chat models
+ * alongside a structured fallback report for any models that fell back to hardcoded defaults.
+ */
+export function mapRemoteModelsWithFallbacks(
   entries: readonly RemoteModelEntry[],
   options: MapRemoteModelsOptions,
-): readonly Model<Api>[] {
+): MappedRemoteModelsWithFallbacks {
   const seenIds = new Set<string>();
   const models: Model<Api>[] = [];
+  const fallbackEntries: ModelMetadataFallback[] = [];
   const preferredProvider = options.builtinCatalog.inferProviderFromBaseUrl(options.baseUrl);
   const chatContext: ChatCapabilityContext = {
     builtinCatalog: options.builtinCatalog,
@@ -263,8 +325,29 @@ export function mapRemoteModels(
       continue;
     }
     seenIds.add(entry.id);
-    models.push(mapRemoteModelEntry(entry, options));
+    const mapped = mapRemoteModelEntryWithFallbacks(entry, options);
+    models.push(mapped.model);
+    if (mapped.fallbackFields.length > 0) {
+      fallbackEntries.push({
+        modelId: mapped.model.id,
+        fields: mapped.fallbackFields,
+      });
+    }
   }
 
-  return models;
+  const fallbackReport = buildProviderFallbackReport(options.providerId, fallbackEntries);
+  return {
+    models,
+    ...(fallbackReport !== undefined ? { fallbackReport } : {}),
+  };
+}
+
+/**
+ * Filter, deduplicate, and map a list of remote `/v1/models` entries into Pi chat models.
+ */
+export function mapRemoteModels(
+  entries: readonly RemoteModelEntry[],
+  options: MapRemoteModelsOptions,
+): readonly Model<Api>[] {
+  return mapRemoteModelsWithFallbacks(entries, options).models;
 }

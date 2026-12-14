@@ -1,9 +1,16 @@
 import { z } from "zod";
-import { KnownWireApi } from "./_enums.js";
+import { FallbackMetadataField, KnownWireApi } from "./_enums.js";
 import { stripJsonc } from "./_jsonc.js";
 
 const StaticModelMarkerSchema = z.looseObject({
   id: z.string().min(1),
+});
+
+const ModelOverrideMarkerSchema = z.looseObject({
+  contextWindow: z.number().optional(),
+  maxTokens: z.number().optional(),
+  reasoning: z.boolean().optional(),
+  input: z.array(z.string()).optional(),
 });
 
 const ProviderConfigEntrySchema = z.looseObject({
@@ -14,6 +21,7 @@ const ProviderConfigEntrySchema = z.looseObject({
   headers: z.record(z.string(), z.string()).optional(),
   authHeader: z.boolean().optional(),
   models: z.array(StaticModelMarkerSchema).optional(),
+  modelOverrides: z.record(z.string(), ModelOverrideMarkerSchema).optional(),
 });
 
 export const ModelsConfigFileSchema = z.looseObject({
@@ -29,6 +37,7 @@ export interface EligibleProviderConfig {
   readonly api: string;
   readonly headers?: Readonly<Record<string, string>>;
   readonly authHeader: boolean;
+  readonly overriddenFieldsByModel?: Readonly<Record<string, readonly FallbackMetadataField[]>>;
 }
 
 export enum ModelsConfigParseErrorKind {
@@ -41,6 +50,39 @@ export type ModelsConfigParseResult =
   | { readonly ok: false; readonly errorKind: ModelsConfigParseErrorKind };
 
 const RADIUS_OAUTH = "radius";
+
+function extractOverriddenFieldsByModel(
+  modelOverrides: z.infer<typeof ProviderConfigEntrySchema>["modelOverrides"],
+): Readonly<Record<string, readonly FallbackMetadataField[]>> | undefined {
+  if (modelOverrides === undefined) {
+    return undefined;
+  }
+
+  const byModel: Record<string, readonly FallbackMetadataField[]> = {};
+  let hasAny = false;
+
+  for (const [modelId, override] of Object.entries(modelOverrides)) {
+    const fields: FallbackMetadataField[] = [];
+    if (override.contextWindow !== undefined) {
+      fields.push(FallbackMetadataField.ContextWindow);
+    }
+    if (override.maxTokens !== undefined) {
+      fields.push(FallbackMetadataField.MaxTokens);
+    }
+    if (override.reasoning !== undefined) {
+      fields.push(FallbackMetadataField.Reasoning);
+    }
+    if (override.input !== undefined) {
+      fields.push(FallbackMetadataField.Input);
+    }
+    if (fields.length > 0) {
+      byModel[modelId] = fields;
+      hasAny = true;
+    }
+  }
+
+  return hasAny ? byModel : undefined;
+}
 
 export function parseModelsConfigJsonc(rawContent: string): ModelsConfigParseResult {
   const cleaned = stripJsonc(rawContent);
@@ -84,6 +126,7 @@ export function selectEligibleProviders(
       continue;
     }
 
+    const overriddenFieldsByModel = extractOverriddenFieldsByModel(entry.modelOverrides);
     const provider: EligibleProviderConfig = {
       id: providerId,
       name: entry.name ?? providerId,
@@ -91,6 +134,7 @@ export function selectEligibleProviders(
       api: entry.api ?? KnownWireApi.OpenAICompletions,
       authHeader: entry.authHeader ?? false,
       ...(entry.headers !== undefined ? { headers: entry.headers } : {}),
+      ...(overriddenFieldsByModel !== undefined ? { overriddenFieldsByModel } : {}),
     };
     eligible.push(provider);
   }

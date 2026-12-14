@@ -4,8 +4,15 @@ export {
   type BuiltinNonChatSnapshot,
   createBuiltinCatalogIndex,
 } from "./_builtin-catalog.js";
-export { ConfigValueKind, KnownWireApi } from "./_enums.js";
-export { mapRemoteModels } from "./_mapper.js";
+export { ConfigValueKind, FallbackMetadataField, KnownWireApi } from "./_enums.js";
+export {
+  filterReportByModelOverrides,
+  formatFallbackDetailsReport,
+  formatProviderFallbackWarning,
+  type ProviderFallbackReport,
+  parseRefreshCommandArgs,
+} from "./_fallbacks.js";
+export { mapRemoteModels, mapRemoteModelsWithFallbacks } from "./_mapper.js";
 export {
   type EligibleProviderConfig,
   parseModelsConfigJsonc,

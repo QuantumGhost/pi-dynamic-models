@@ -1,17 +1,25 @@
 import { type ModelsRefreshResult, ModelsError, type Provider } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { formatFallbackDetailsReport, parseRefreshCommandArgs } from "../core/index.js";
 import { getBuiltinProviderIdSet } from "./_builtin-providers.js";
 import { loadEligibleProviderById, loadEligibleProviders } from "./_config-loader.js";
+import {
+  createFallbackDiagnosticsStore,
+  type FallbackDiagnosticsStore,
+} from "./_fallback-diagnostics.js";
 import { createDynamicModelsProvider } from "./_provider-factory.js";
 
 const REFRESH_COMMAND_NAME = "models-refresh";
 const MANUAL_REFRESH_TIMEOUT_MS = 30_000;
 
-export interface RefreshCommandContext {
+export interface NotificationContext {
   readonly hasUI: boolean;
   readonly ui: {
     notify(message: string, type?: "info" | "warning" | "error"): void;
   };
+}
+
+export interface RefreshCommandContext extends NotificationContext {
   readonly modelRegistry: {
     refresh(options?: {
       readonly providers?: readonly string[];
@@ -23,6 +31,8 @@ export interface RefreshCommandContext {
   };
 }
 
+export type FallbackNotificationEvent = "session_start" | "model_select" | "before_agent_start";
+
 export interface DynamicModelsExtensionHost {
   registerProvider(provider: Provider): void;
   unregisterProvider(providerName: string): void;
@@ -33,18 +43,22 @@ export interface DynamicModelsExtensionHost {
       readonly handler: (args: string, ctx: RefreshCommandContext) => Promise<void>;
     },
   ): void;
-  on(event: "session_shutdown", handler: () => void): void;
+  onShutdown(handler: () => void): void;
+  onLifecycleEvent(
+    event: FallbackNotificationEvent,
+    handler: (ctx: NotificationContext) => void,
+  ): void;
 }
 
-function parseTargetProviders(
-  rawArgs: string,
+export interface RegisterDynamicModelsOptions {
+  readonly resolveAgentDir?: () => string;
+  readonly diagnostics?: FallbackDiagnosticsStore;
+}
+
+function splitTargetProviders(
+  requested: readonly string[],
   registeredIds: readonly string[],
 ): { readonly valid: readonly string[]; readonly unknown: readonly string[] } {
-  const requested = rawArgs
-    .split(/[\s,]+/)
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0);
-
   if (requested.length === 0) {
     return { valid: registeredIds, unknown: [] };
   }
@@ -109,10 +123,25 @@ export function formatSafeRefreshError(error: Error): string {
 
 export function registerDynamicModelsExtension(
   host: DynamicModelsExtensionHost,
-  resolveAgentDir: () => string = getAgentDir,
+  options: RegisterDynamicModelsOptions = {},
 ): void {
+  const resolveAgentDir = options.resolveAgentDir ?? getAgentDir;
+  const diagnostics = options.diagnostics ?? createFallbackDiagnosticsStore();
   const builtinProviderIds = getBuiltinProviderIdSet();
   const registeredIds = new Set<string>();
+
+  const flushUiFallbackWarnings = (
+    ctx: NotificationContext,
+    providerIds?: readonly string[],
+    force = false,
+  ): void => {
+    if (!ctx.hasUI) {
+      return;
+    }
+    for (const warning of diagnostics.collectPendingUiWarnings(providerIds, { force })) {
+      ctx.ui.notify(warning, "warning");
+    }
+  };
 
   const syncRegisteredProviders = (): {
     readonly ids: readonly string[];
@@ -126,6 +155,7 @@ export function registerDynamicModelsExtension(
     for (const existingId of [...registeredIds]) {
       if (!eligibleSet.has(existingId)) {
         host.unregisterProvider(existingId);
+        diagnostics.clearProvider(existingId);
         registeredIds.delete(existingId);
         changed = true;
       }
@@ -138,6 +168,7 @@ export function registerDynamicModelsExtension(
       const providerId = providerConfig.id;
       host.registerProvider(
         createDynamicModelsProvider(providerConfig, {
+          diagnostics,
           loadCurrentConfig: () =>
             loadEligibleProviderById(resolveAgentDir(), providerId, builtinProviderIds),
         }),
@@ -151,17 +182,58 @@ export function registerDynamicModelsExtension(
 
   syncRegisteredProviders();
 
-  host.on("session_shutdown", () => {
+  host.onShutdown(() => {
     for (const id of [...registeredIds]) {
       host.unregisterProvider(id);
       registeredIds.delete(id);
     }
+    diagnostics.clearAll();
   });
+
+  const notifyOnLifecycleEvent = (ctx: NotificationContext): void => {
+    flushUiFallbackWarnings(ctx);
+  };
+  host.onLifecycleEvent("session_start", notifyOnLifecycleEvent);
+  host.onLifecycleEvent("model_select", notifyOnLifecycleEvent);
+  host.onLifecycleEvent("before_agent_start", notifyOnLifecycleEvent);
 
   host.registerCommand(REFRESH_COMMAND_NAME, {
     description:
-      "Refresh dynamic /v1/models catalogs for custom models.json providers (optional: provider IDs)",
+      "Refresh dynamic /v1/models catalogs (or pass --fallbacks [provider ...] to inspect default-metadata fallbacks)",
     handler: async (args, ctx) => {
+      const parsedArgs = parseRefreshCommandArgs(args);
+
+      if (parsedArgs.showFallbacks) {
+        const currentIds = [...registeredIds];
+        const { valid, unknown } = splitTargetProviders(parsedArgs.providerIds, currentIds);
+        if (unknown.length > 0 && valid.length === 0) {
+          const message =
+            currentIds.length > 0
+              ? `Unknown dynamic provider(s): ${unknown.join(", ")}. Registered: ${currentIds.join(", ")}.`
+              : `Unknown dynamic provider(s): ${unknown.join(", ")}. No dynamic providers registered.`;
+          if (ctx.hasUI) {
+            ctx.ui.notify(message, "warning");
+          } else {
+            diagnostics.emitStderrLine(`[pi-dynamic-models] ${message}`);
+          }
+          return;
+        }
+
+        const filterIds = parsedArgs.providerIds.length > 0 ? valid : undefined;
+        const reports = diagnostics.getReports(filterIds);
+        let details = formatFallbackDetailsReport(reports, filterIds);
+        if (unknown.length > 0) {
+          details = `${details}\nIgnored unknown provider(s): ${unknown.join(", ")}.`;
+        }
+
+        if (ctx.hasUI) {
+          ctx.ui.notify(details, reports.length > 0 ? "warning" : "info");
+        } else {
+          diagnostics.emitStderrLine(details);
+        }
+        return;
+      }
+
       const { ids: currentRegistered, changed } = syncRegisteredProviders();
 
       if (currentRegistered.length === 0) {
@@ -174,7 +246,7 @@ export function registerDynamicModelsExtension(
         return;
       }
 
-      const { valid, unknown } = parseTargetProviders(args, currentRegistered);
+      const { valid, unknown } = splitTargetProviders(parsedArgs.providerIds, currentRegistered);
       if (unknown.length > 0 && valid.length === 0) {
         if (ctx.hasUI) {
           ctx.ui.notify(
@@ -231,6 +303,7 @@ export function registerDynamicModelsExtension(
 
       const level = result.errors.size > 0 ? "warning" : "info";
       ctx.ui.notify(`Models refreshed — ${summaryParts.join("; ")}`, level);
+      flushUiFallbackWarnings(ctx, valid, true);
     },
   });
 }

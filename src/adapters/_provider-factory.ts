@@ -14,17 +14,19 @@ import {
   type BuiltinCatalogIndex,
   type EligibleProviderConfig,
   getHeaderEnvVarNames,
-  mapRemoteModels,
+  mapRemoteModelsWithFallbacks,
   normalizeBaseUrl,
 } from "../core/index.js";
 import { streamSimpleWithApi, streamWithApi } from "./_api-streams.js";
 import { getBuiltinCatalogIndex } from "./_builtin-providers.js";
+import type { FallbackDiagnosticsStore } from "./_fallback-diagnostics.js";
 import { fetchRemoteModels, RemoteFetchStatus } from "./_http-client.js";
 import { type CommandExecutor, resolveConfiguredHeaders } from "./_value-resolver.js";
 
 export interface DynamicProviderDependencies {
   readonly loadCurrentConfig?: () => EligibleProviderConfig | undefined;
   readonly builtinCatalog?: BuiltinCatalogIndex;
+  readonly diagnostics?: FallbackDiagnosticsStore;
   readonly fetchFn?: FetchFunction;
   readonly executeCommand?: CommandExecutor;
   readonly timeoutMs?: number;
@@ -165,6 +167,7 @@ export function createDynamicModelsProvider(
       // headers, and authHeader are atomically consistent with the latest config.
       const activeConfig = readActiveConfig();
       if (activeConfig === undefined) {
+        deps.diagnostics?.clearProvider(initialConfig.id);
         await context.publish({
           persist: null,
           update: () => {
@@ -247,6 +250,7 @@ export function createDynamicModelsProvider(
             `Unexpected HTTP 304 without cached models for provider "${activeConfig.id}"`,
           );
         }
+        deps.diagnostics?.applyOverrides(activeConfig.id, activeConfig.overriddenFieldsByModel);
         const etag = fetchResult.etag ?? context.stored?.etag;
         const lastModified = fetchResult.lastModified ?? context.stored?.lastModified;
         await context.publish({
@@ -264,11 +268,14 @@ export function createDynamicModelsProvider(
       }
 
       const builtinCatalog = deps.builtinCatalog ?? getBuiltinCatalogIndex();
-      const mappedModels = mapRemoteModels(fetchResult.entries, {
+      const mapped = mapRemoteModelsWithFallbacks(fetchResult.entries, {
         providerId: activeConfig.id,
         baseUrl: effectiveBaseUrl,
         api: activeConfig.api,
         builtinCatalog,
+        ...(activeConfig.overriddenFieldsByModel !== undefined
+          ? { overriddenFieldsByModel: activeConfig.overriddenFieldsByModel }
+          : {}),
       });
 
       if (context.signal.aborted) {
@@ -277,7 +284,7 @@ export function createDynamicModelsProvider(
 
       await context.publish({
         persist: {
-          models: mappedModels,
+          models: mapped.models,
           checkedAt: now(),
           ...(fetchResult.etag !== undefined ? { etag: fetchResult.etag } : {}),
           ...(fetchResult.lastModified !== undefined
@@ -285,9 +292,10 @@ export function createDynamicModelsProvider(
             : {}),
         },
         update: () => {
-          models = mappedModels;
+          models = mapped.models;
         },
       });
+      deps.diagnostics?.record(activeConfig.id, mapped.fallbackReport);
     },
     stream: (model, context, options) => streamWithApi(model, context, options),
     streamSimple: (model, context, options) => streamSimpleWithApi(model, context, options),

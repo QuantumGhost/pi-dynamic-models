@@ -918,12 +918,13 @@ describe("registerDynamicModelsExtension, session_shutdown & sanitized /models-r
           refreshHandler = options.handler;
         }
       },
-      on: (_event, handler) => {
+      onShutdown: (handler) => {
         shutdownHandler = handler;
       },
+      onLifecycleEvent: () => {},
     };
 
-    registerDynamicModelsExtension(host, () => tmpDir);
+    registerDynamicModelsExtension(host, { resolveAgentDir: () => tmpDir });
 
     expect([...registeredProviders.keys()]).toEqual(["gw-one"]);
     expect(refreshHandler).toBeDefined();

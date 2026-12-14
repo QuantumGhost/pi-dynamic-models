@@ -288,6 +288,116 @@ var DEFAULT_CONTEXT_WINDOW = 128e3;
 var DEFAULT_MAX_TOKENS = 16384;
 var DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
 
+// src/core/_fallbacks.ts
+var MAX_WARNING_LISTED_MODELS = 3;
+var FALLBACK_FIELD_ORDER = /* @__PURE__ */ new Map([
+  ["contextWindow" /* ContextWindow */, 0],
+  ["maxTokens" /* MaxTokens */, 1],
+  ["reasoning" /* Reasoning */, 2],
+  ["input" /* Input */, 3]
+]);
+function sortFallbackFields(fields) {
+  const unique = [...new Set(fields)];
+  return unique.sort(
+    (a, b) => (FALLBACK_FIELD_ORDER.get(a) ?? 99) - (FALLBACK_FIELD_ORDER.get(b) ?? 99)
+  );
+}
+function buildProviderFallbackReport(providerId, models) {
+  const normalized = [];
+  for (const entry of models) {
+    const sortedFields = sortFallbackFields(entry.fields);
+    if (sortedFields.length > 0) {
+      normalized.push({ modelId: entry.modelId, fields: sortedFields });
+    }
+  }
+  if (normalized.length === 0) {
+    return void 0;
+  }
+  const signatureParts = [...normalized].sort((a, b) => a.modelId.localeCompare(b.modelId)).map((entry) => `${entry.modelId}:${entry.fields.join(",")}`);
+  return {
+    providerId,
+    models: normalized,
+    signature: `${providerId}|${signatureParts.join(";")}`
+  };
+}
+function filterReportByModelOverrides(report, overriddenFieldsByModel) {
+  if (overriddenFieldsByModel === void 0) {
+    return report;
+  }
+  const remaining = [];
+  for (const entry of report.models) {
+    const overrides = overriddenFieldsByModel[entry.modelId];
+    if (overrides === void 0 || overrides.length === 0) {
+      remaining.push(entry);
+      continue;
+    }
+    const overrideSet = new Set(overrides);
+    const fields = entry.fields.filter((field) => !overrideSet.has(field));
+    if (fields.length > 0) {
+      remaining.push({ modelId: entry.modelId, fields });
+    }
+  }
+  return buildProviderFallbackReport(report.providerId, remaining);
+}
+function formatProviderFallbackWarning(report, maxListedModels = MAX_WARNING_LISTED_MODELS) {
+  const total = report.models.length;
+  const shown = report.models.slice(0, maxListedModels).map((entry) => entry.modelId);
+  const remaining = total - shown.length;
+  const modelList = remaining > 0 ? `${shown.join(", ")}, and ${remaining} more` : shown.join(", ");
+  const noun = total === 1 ? "model" : "models";
+  return `${report.providerId}: ${total} ${noun} fell back to default metadata (${modelList}). Run /models-refresh --fallbacks for details or set modelOverrides in models.json.`;
+}
+function formatFallbackFieldDefault(field) {
+  switch (field) {
+    case "contextWindow" /* ContextWindow */:
+      return `contextWindow=${DEFAULT_CONTEXT_WINDOW}`;
+    case "maxTokens" /* MaxTokens */:
+      return `maxTokens=${DEFAULT_MAX_TOKENS}`;
+    case "reasoning" /* Reasoning */:
+      return "reasoning=false";
+    case "input" /* Input */:
+      return 'input=["text"]';
+  }
+}
+function formatFallbackDetailsReport(reports, requestedProviderIds) {
+  if (reports.length === 0) {
+    if (requestedProviderIds !== void 0 && requestedProviderIds.length > 0) {
+      return `No default-metadata fallbacks recorded for: ${requestedProviderIds.join(", ")}.`;
+    }
+    return "No models are currently using hardcoded default metadata.";
+  }
+  const lines = ["Dynamic models using hardcoded default metadata:"];
+  for (const report of reports) {
+    lines.push("");
+    lines.push(
+      `[${report.providerId}] (${report.models.length} ${report.models.length === 1 ? "model" : "models"})`
+    );
+    for (const model of report.models) {
+      const details = model.fields.map(formatFallbackFieldDefault).join(", ");
+      lines.push(`  - ${model.modelId}: ${details}`);
+    }
+  }
+  lines.push("");
+  lines.push('Tip: set "modelOverrides" for these model IDs in models.json to silence warnings.');
+  return lines.join("\n");
+}
+var FALLBACKS_FLAG = "--fallbacks";
+function parseRefreshCommandArgs(rawArgs) {
+  const tokens = rawArgs.split(/[\s,]+/).map((part) => part.trim()).filter((part) => part.length > 0);
+  let showFallbacks = false;
+  const providerIds = [];
+  for (const token of tokens) {
+    if (token === FALLBACKS_FLAG) {
+      showFallbacks = true;
+      continue;
+    }
+    if (!providerIds.includes(token)) {
+      providerIds.push(token);
+    }
+  }
+  return { showFallbacks, providerIds };
+}
+
 // src/core/_pricing.ts
 var ONE_MILLION = 1e6;
 var ZERO_MODEL_COST = {
@@ -735,16 +845,18 @@ function isChatCapableRemoteModel(entry, context = {}) {
 function isFreeModelId(id) {
   return FREE_SUFFIX_RE.test(id.trim());
 }
-function mapRemoteModelEntry(entry, options) {
+function mapRemoteModelEntryWithFallbacks(entry, options) {
   const preferredProvider = options.builtinCatalog.inferProviderFromBaseUrl(options.baseUrl);
   const builtin = options.builtinCatalog.findMatch(
     entry.id,
     collectCanonicalIds(entry),
     preferredProvider
   );
+  const overrides = new Set(options.overriddenFieldsByModel?.[entry.id] ?? []);
+  const fallbackFields = [];
   const remoteName = entry.name?.trim() || entry.display_name?.trim();
   const name = remoteName || builtin?.name || entry.id;
-  const contextWindow = firstPositiveInteger([
+  const remoteContextWindow = firstPositiveInteger([
     entry.top_provider?.context_length,
     entry.context_window,
     entry.context_length,
@@ -752,7 +864,11 @@ function mapRemoteModelEntry(entry, options) {
     entry.limit?.context,
     entry.max_input_tokens,
     entry.limit?.input
-  ]) ?? builtin?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+  ]);
+  if (remoteContextWindow === void 0 && builtin?.contextWindow === void 0 && !overrides.has("contextWindow" /* ContextWindow */)) {
+    fallbackFields.push("contextWindow" /* ContextWindow */);
+  }
+  const contextWindow = remoteContextWindow ?? builtin?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
   const remoteMaxTokens = firstPositiveInteger([
     entry.top_provider?.max_completion_tokens,
     entry.top_provider?.max_output_tokens,
@@ -761,32 +877,45 @@ function mapRemoteModelEntry(entry, options) {
     entry.max_tokens,
     entry.limit?.output
   ]);
+  if (remoteMaxTokens === void 0 && builtin?.maxTokens === void 0 && !overrides.has("maxTokens" /* MaxTokens */)) {
+    fallbackFields.push("maxTokens" /* MaxTokens */);
+  }
   const rawMaxTokens = remoteMaxTokens ?? builtin?.maxTokens ?? DEFAULT_MAX_TOKENS;
   const maxTokens = Math.min(rawMaxTokens, contextWindow);
   const remoteInput = extractInputModalities(entry);
+  if (remoteInput === void 0 && builtin === void 0 && !overrides.has("input" /* Input */)) {
+    fallbackFields.push("input" /* Input */);
+  }
   const input2 = remoteInput ? [...remoteInput] : builtin ? [...builtin.input] : ["text" /* Text */];
   const remoteThinking = deriveThinkingCapabilities(entry);
+  if (remoteThinking.reasoning === void 0 && builtin === void 0 && !overrides.has("reasoning" /* Reasoning */)) {
+    fallbackFields.push("reasoning" /* Reasoning */);
+  }
   const reasoning = remoteThinking.reasoning ?? builtin?.reasoning ?? false;
   const thinkingLevelMap = remoteThinking.thinkingLevelMap ?? (remoteThinking.reasoning === void 0 ? builtin?.thinkingLevelMap : void 0);
   const remoteCost = extractModelCost(entry);
   const cost = remoteCost ?? (isFreeModelId(entry.id) ? ZERO_MODEL_COST : builtin?.cost ?? ZERO_MODEL_COST);
   return {
-    id: entry.id,
-    name,
-    api: options.api,
-    provider: options.providerId,
-    baseUrl: options.baseUrl,
-    reasoning,
-    ...thinkingLevelMap !== void 0 ? { thinkingLevelMap } : {},
-    input: input2,
-    cost,
-    contextWindow,
-    maxTokens
+    model: {
+      id: entry.id,
+      name,
+      api: options.api,
+      provider: options.providerId,
+      baseUrl: options.baseUrl,
+      reasoning,
+      ...thinkingLevelMap !== void 0 ? { thinkingLevelMap } : {},
+      input: input2,
+      cost,
+      contextWindow,
+      maxTokens
+    },
+    fallbackFields
   };
 }
-function mapRemoteModels(entries, options) {
+function mapRemoteModelsWithFallbacks(entries, options) {
   const seenIds = /* @__PURE__ */ new Set();
   const models = [];
+  const fallbackEntries = [];
   const preferredProvider = options.builtinCatalog.inferProviderFromBaseUrl(options.baseUrl);
   const chatContext = {
     builtinCatalog: options.builtinCatalog,
@@ -800,9 +929,20 @@ function mapRemoteModels(entries, options) {
       continue;
     }
     seenIds.add(entry.id);
-    models.push(mapRemoteModelEntry(entry, options));
+    const mapped = mapRemoteModelEntryWithFallbacks(entry, options);
+    models.push(mapped.model);
+    if (mapped.fallbackFields.length > 0) {
+      fallbackEntries.push({
+        modelId: mapped.model.id,
+        fields: mapped.fallbackFields
+      });
+    }
   }
-  return models;
+  const fallbackReport = buildProviderFallbackReport(options.providerId, fallbackEntries);
+  return {
+    models,
+    ...fallbackReport !== void 0 ? { fallbackReport } : {}
+  };
 }
 
 // node_modules/zod/v4/classic/external.js
@@ -20626,6 +20766,12 @@ function stripTrailingCommas(input2) {
 var StaticModelMarkerSchema = external_exports.looseObject({
   id: external_exports.string().min(1)
 });
+var ModelOverrideMarkerSchema = external_exports.looseObject({
+  contextWindow: external_exports.number().optional(),
+  maxTokens: external_exports.number().optional(),
+  reasoning: external_exports.boolean().optional(),
+  input: external_exports.array(external_exports.string()).optional()
+});
 var ProviderConfigEntrySchema = external_exports.looseObject({
   name: external_exports.string().min(1).optional(),
   baseUrl: external_exports.string().min(1).optional(),
@@ -20633,12 +20779,40 @@ var ProviderConfigEntrySchema = external_exports.looseObject({
   oauth: external_exports.string().min(1).optional(),
   headers: external_exports.record(external_exports.string(), external_exports.string()).optional(),
   authHeader: external_exports.boolean().optional(),
-  models: external_exports.array(StaticModelMarkerSchema).optional()
+  models: external_exports.array(StaticModelMarkerSchema).optional(),
+  modelOverrides: external_exports.record(external_exports.string(), ModelOverrideMarkerSchema).optional()
 });
 var ModelsConfigFileSchema = external_exports.looseObject({
   providers: external_exports.record(external_exports.string(), ProviderConfigEntrySchema)
 });
 var RADIUS_OAUTH = "radius";
+function extractOverriddenFieldsByModel(modelOverrides) {
+  if (modelOverrides === void 0) {
+    return void 0;
+  }
+  const byModel = {};
+  let hasAny = false;
+  for (const [modelId, override] of Object.entries(modelOverrides)) {
+    const fields = [];
+    if (override.contextWindow !== void 0) {
+      fields.push("contextWindow" /* ContextWindow */);
+    }
+    if (override.maxTokens !== void 0) {
+      fields.push("maxTokens" /* MaxTokens */);
+    }
+    if (override.reasoning !== void 0) {
+      fields.push("reasoning" /* Reasoning */);
+    }
+    if (override.input !== void 0) {
+      fields.push("input" /* Input */);
+    }
+    if (fields.length > 0) {
+      byModel[modelId] = fields;
+      hasAny = true;
+    }
+  }
+  return hasAny ? byModel : void 0;
+}
 function parseModelsConfigJsonc(rawContent) {
   const cleaned = stripJsonc(rawContent);
   let parsed;
@@ -20668,13 +20842,15 @@ function selectEligibleProviders(config2, builtinProviderIds) {
     if (entry.models !== void 0) {
       continue;
     }
+    const overriddenFieldsByModel = extractOverriddenFieldsByModel(entry.modelOverrides);
     const provider = {
       id: providerId,
       name: entry.name ?? providerId,
       baseUrl: trimmedBaseUrl,
       api: entry.api ?? "openai-completions" /* OpenAICompletions */,
       authHeader: entry.authHeader ?? false,
-      ...entry.headers !== void 0 ? { headers: entry.headers } : {}
+      ...entry.headers !== void 0 ? { headers: entry.headers } : {},
+      ...overriddenFieldsByModel !== void 0 ? { overriddenFieldsByModel } : {}
     };
     eligible.push(provider);
   }
@@ -21124,6 +21300,89 @@ function loadEligibleProviderById(agentDir, providerId, builtinProviderIds) {
   );
 }
 
+// src/adapters/_fallback-diagnostics.ts
+function createFallbackDiagnosticsStore(options = {}) {
+  const reports = /* @__PURE__ */ new Map();
+  const lastUiSignature = /* @__PURE__ */ new Map();
+  const lastStderrSignature = /* @__PURE__ */ new Map();
+  const isNonTui = options.isNonTui ?? (() => process.stdout.isTTY !== true);
+  const writeStderr = options.writeStderr ?? ((line) => {
+    process.stderr.write(`${line}
+`);
+  });
+  const emitStderrIfNeeded = (report) => {
+    if (!isNonTui()) {
+      return;
+    }
+    if (lastStderrSignature.get(report.providerId) === report.signature) {
+      return;
+    }
+    lastStderrSignature.set(report.providerId, report.signature);
+    writeStderr(`[pi-dynamic-models] ${formatProviderFallbackWarning(report)}`);
+  };
+  const selectReports = (providerIds) => {
+    if (providerIds === void 0) {
+      return [...reports.values()];
+    }
+    const selected = [];
+    for (const providerId of providerIds) {
+      const report = reports.get(providerId);
+      if (report !== void 0) {
+        selected.push(report);
+      }
+    }
+    return selected;
+  };
+  return {
+    record(providerId, report) {
+      if (report === void 0) {
+        reports.delete(providerId);
+        lastUiSignature.delete(providerId);
+        lastStderrSignature.delete(providerId);
+        return;
+      }
+      reports.set(providerId, report);
+      emitStderrIfNeeded(report);
+    },
+    applyOverrides(providerId, overriddenFieldsByModel) {
+      const existing = reports.get(providerId);
+      if (existing === void 0) {
+        return;
+      }
+      const updated = filterReportByModelOverrides(existing, overriddenFieldsByModel);
+      this.record(providerId, updated);
+    },
+    clearProvider(providerId) {
+      reports.delete(providerId);
+      lastUiSignature.delete(providerId);
+      lastStderrSignature.delete(providerId);
+    },
+    clearAll() {
+      reports.clear();
+      lastUiSignature.clear();
+      lastStderrSignature.clear();
+    },
+    getReports: selectReports,
+    collectPendingUiWarnings(providerIds, collectOptions = {}) {
+      const warnings = [];
+      for (const report of selectReports(providerIds)) {
+        if (collectOptions.force !== true && lastUiSignature.get(report.providerId) === report.signature) {
+          continue;
+        }
+        lastUiSignature.set(report.providerId, report.signature);
+        warnings.push(formatProviderFallbackWarning(report));
+      }
+      return warnings;
+    },
+    emitStderrLine(text) {
+      if (!isNonTui()) {
+        return;
+      }
+      writeStderr(text);
+    }
+  };
+}
+
 // src/adapters/_provider-factory.ts
 import {
   isModelType as isModelType2,
@@ -21563,6 +21822,7 @@ function createDynamicModelsProvider(initialConfig, deps = {}) {
     refreshModels: async (context) => {
       const activeConfig = readActiveConfig();
       if (activeConfig === void 0) {
+        deps.diagnostics?.clearProvider(initialConfig.id);
         await context.publish({
           persist: null,
           update: () => {
@@ -21633,6 +21893,7 @@ function createDynamicModelsProvider(initialConfig, deps = {}) {
             `Unexpected HTTP 304 without cached models for provider "${activeConfig.id}"`
           );
         }
+        deps.diagnostics?.applyOverrides(activeConfig.id, activeConfig.overriddenFieldsByModel);
         const etag = fetchResult.etag ?? context.stored?.etag;
         const lastModified = fetchResult.lastModified ?? context.stored?.lastModified;
         await context.publish({
@@ -21649,26 +21910,28 @@ function createDynamicModelsProvider(initialConfig, deps = {}) {
         return;
       }
       const builtinCatalog = deps.builtinCatalog ?? getBuiltinCatalogIndex();
-      const mappedModels = mapRemoteModels(fetchResult.entries, {
+      const mapped = mapRemoteModelsWithFallbacks(fetchResult.entries, {
         providerId: activeConfig.id,
         baseUrl: effectiveBaseUrl,
         api: activeConfig.api,
-        builtinCatalog
+        builtinCatalog,
+        ...activeConfig.overriddenFieldsByModel !== void 0 ? { overriddenFieldsByModel: activeConfig.overriddenFieldsByModel } : {}
       });
       if (context.signal.aborted) {
         return;
       }
       await context.publish({
         persist: {
-          models: mappedModels,
+          models: mapped.models,
           checkedAt: now(),
           ...fetchResult.etag !== void 0 ? { etag: fetchResult.etag } : {},
           ...fetchResult.lastModified !== void 0 ? { lastModified: fetchResult.lastModified } : {}
         },
         update: () => {
-          models = mappedModels;
+          models = mapped.models;
         }
       });
+      deps.diagnostics?.record(activeConfig.id, mapped.fallbackReport);
     },
     stream: (model, context, options) => streamWithApi(model, context, options),
     streamSimple: (model, context, options) => streamSimpleWithApi(model, context, options)
@@ -21678,8 +21941,7 @@ function createDynamicModelsProvider(initialConfig, deps = {}) {
 // src/adapters/_extension.ts
 var REFRESH_COMMAND_NAME = "models-refresh";
 var MANUAL_REFRESH_TIMEOUT_MS = 3e4;
-function parseTargetProviders(rawArgs, registeredIds) {
-  const requested = rawArgs.split(/[\s,]+/).map((part) => part.trim()).filter((part) => part.length > 0);
+function splitTargetProviders(requested, registeredIds) {
   if (requested.length === 0) {
     return { valid: registeredIds, unknown: [] };
   }
@@ -21731,9 +21993,19 @@ function formatSafeRefreshError(error62) {
   }
   return "refresh failed";
 }
-function registerDynamicModelsExtension(host, resolveAgentDir = getAgentDir) {
+function registerDynamicModelsExtension(host, options = {}) {
+  const resolveAgentDir = options.resolveAgentDir ?? getAgentDir;
+  const diagnostics = options.diagnostics ?? createFallbackDiagnosticsStore();
   const builtinProviderIds = getBuiltinProviderIdSet();
   const registeredIds = /* @__PURE__ */ new Set();
+  const flushUiFallbackWarnings = (ctx, providerIds, force = false) => {
+    if (!ctx.hasUI) {
+      return;
+    }
+    for (const warning of diagnostics.collectPendingUiWarnings(providerIds, { force })) {
+      ctx.ui.notify(warning, "warning");
+    }
+  };
   const syncRegisteredProviders = () => {
     const agentDir = resolveAgentDir();
     const eligibleProviders = loadEligibleProviders(agentDir, builtinProviderIds);
@@ -21742,6 +22014,7 @@ function registerDynamicModelsExtension(host, resolveAgentDir = getAgentDir) {
     for (const existingId of [...registeredIds]) {
       if (!eligibleSet.has(existingId)) {
         host.unregisterProvider(existingId);
+        diagnostics.clearProvider(existingId);
         registeredIds.delete(existingId);
         changed = true;
       }
@@ -21753,6 +22026,7 @@ function registerDynamicModelsExtension(host, resolveAgentDir = getAgentDir) {
       const providerId = providerConfig.id;
       host.registerProvider(
         createDynamicModelsProvider(providerConfig, {
+          diagnostics,
           loadCurrentConfig: () => loadEligibleProviderById(resolveAgentDir(), providerId, builtinProviderIds)
         })
       );
@@ -21762,15 +22036,49 @@ function registerDynamicModelsExtension(host, resolveAgentDir = getAgentDir) {
     return { ids: [...registeredIds], changed };
   };
   syncRegisteredProviders();
-  host.on("session_shutdown", () => {
+  host.onShutdown(() => {
     for (const id of [...registeredIds]) {
       host.unregisterProvider(id);
       registeredIds.delete(id);
     }
+    diagnostics.clearAll();
   });
+  const notifyOnLifecycleEvent = (ctx) => {
+    flushUiFallbackWarnings(ctx);
+  };
+  host.onLifecycleEvent("session_start", notifyOnLifecycleEvent);
+  host.onLifecycleEvent("model_select", notifyOnLifecycleEvent);
+  host.onLifecycleEvent("before_agent_start", notifyOnLifecycleEvent);
   host.registerCommand(REFRESH_COMMAND_NAME, {
-    description: "Refresh dynamic /v1/models catalogs for custom models.json providers (optional: provider IDs)",
+    description: "Refresh dynamic /v1/models catalogs (or pass --fallbacks [provider ...] to inspect default-metadata fallbacks)",
     handler: async (args, ctx) => {
+      const parsedArgs = parseRefreshCommandArgs(args);
+      if (parsedArgs.showFallbacks) {
+        const currentIds = [...registeredIds];
+        const { valid: valid2, unknown: unknown3 } = splitTargetProviders(parsedArgs.providerIds, currentIds);
+        if (unknown3.length > 0 && valid2.length === 0) {
+          const message = currentIds.length > 0 ? `Unknown dynamic provider(s): ${unknown3.join(", ")}. Registered: ${currentIds.join(", ")}.` : `Unknown dynamic provider(s): ${unknown3.join(", ")}. No dynamic providers registered.`;
+          if (ctx.hasUI) {
+            ctx.ui.notify(message, "warning");
+          } else {
+            diagnostics.emitStderrLine(`[pi-dynamic-models] ${message}`);
+          }
+          return;
+        }
+        const filterIds = parsedArgs.providerIds.length > 0 ? valid2 : void 0;
+        const reports = diagnostics.getReports(filterIds);
+        let details = formatFallbackDetailsReport(reports, filterIds);
+        if (unknown3.length > 0) {
+          details = `${details}
+Ignored unknown provider(s): ${unknown3.join(", ")}.`;
+        }
+        if (ctx.hasUI) {
+          ctx.ui.notify(details, reports.length > 0 ? "warning" : "info");
+        } else {
+          diagnostics.emitStderrLine(details);
+        }
+        return;
+      }
       const { ids: currentRegistered, changed } = syncRegisteredProviders();
       if (currentRegistered.length === 0) {
         if (ctx.hasUI) {
@@ -21781,7 +22089,7 @@ function registerDynamicModelsExtension(host, resolveAgentDir = getAgentDir) {
         }
         return;
       }
-      const { valid, unknown: unknown2 } = parseTargetProviders(args, currentRegistered);
+      const { valid, unknown: unknown2 } = splitTargetProviders(parsedArgs.providerIds, currentRegistered);
       if (unknown2.length > 0 && valid.length === 0) {
         if (ctx.hasUI) {
           ctx.ui.notify(
@@ -21826,6 +22134,7 @@ function registerDynamicModelsExtension(host, resolveAgentDir = getAgentDir) {
       }
       const level = result.errors.size > 0 ? "warning" : "info";
       ctx.ui.notify(`Models refreshed \u2014 ${summaryParts.join("; ")}`, level);
+      flushUiFallbackWarnings(ctx, valid, true);
     }
   });
 }
@@ -21842,8 +22151,25 @@ function piDynamicModelsExtension(pi) {
     registerCommand: (name, options) => {
       pi.registerCommand(name, options);
     },
-    on: (event, handler) => {
-      pi.on(event, handler);
+    onShutdown: (handler) => {
+      pi.on("session_shutdown", () => {
+        handler();
+      });
+    },
+    onLifecycleEvent: (event, handler) => {
+      if (event === "session_start") {
+        pi.on("session_start", (_ev, ctx) => {
+          handler(ctx);
+        });
+      } else if (event === "model_select") {
+        pi.on("model_select", (_ev, ctx) => {
+          handler(ctx);
+        });
+      } else {
+        pi.on("before_agent_start", (_ev, ctx) => {
+          handler(ctx);
+        });
+      }
     }
   });
 }
