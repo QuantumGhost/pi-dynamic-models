@@ -8,7 +8,7 @@ import {
   RemoteModelType,
 } from "./_enums.js";
 import {
-  buildProviderFallbackReport,
+  deriveFallbackReportWithOverrides,
   type ModelMetadataFallback,
   type ProviderFallbackReport,
 } from "./_fallbacks.js";
@@ -36,16 +36,22 @@ export interface MapRemoteModelsOptions {
   readonly baseUrl: string;
   readonly api: Api;
   readonly builtinCatalog: BuiltinCatalogIndex;
-  readonly overriddenFieldsByModel?: Readonly<Record<string, readonly FallbackMetadataField[]>>;
+  readonly overriddenFieldsByModel?: ReadonlyMap<string, readonly FallbackMetadataField[]>;
 }
 
 export interface MappedRemoteModelResult {
   readonly model: Model<Api>;
+  /** Raw fallback fields before `modelOverrides` are applied. */
+  readonly rawFallbackFields: readonly FallbackMetadataField[];
+  /** Effective fallback fields after subtracting `modelOverrides`. */
   readonly fallbackFields: readonly FallbackMetadataField[];
 }
 
 export interface MappedRemoteModelsWithFallbacks {
   readonly models: readonly Model<Api>[];
+  /** Unfiltered fallback entries before `modelOverrides`, retained for non-destructive re-derivation. */
+  readonly rawFallbacks: readonly ModelMetadataFallback[];
+  /** Visible fallback report after applying `options.overriddenFieldsByModel`. */
   readonly fallbackReport?: ProviderFallbackReport;
 }
 
@@ -56,6 +62,17 @@ function firstPositiveInteger(values: readonly (number | null | undefined)[]): n
       if (truncated >= 1) {
         return truncated;
       }
+    }
+  }
+  return undefined;
+}
+
+function firstNonEmptyStringArray(
+  candidates: readonly (readonly string[] | null | undefined)[],
+): readonly string[] | undefined {
+  for (const candidate of candidates) {
+    if (candidate !== null && candidate !== undefined && candidate.length > 0) {
+      return candidate;
     }
   }
   return undefined;
@@ -72,10 +89,13 @@ function isTextModalityToken(token: string): boolean {
 }
 
 function extractInputModalities(entry: RemoteModelEntry): ModelInputModality[] | undefined {
-  const explicitList =
-    entry.architecture?.input_modalities ?? entry.modalities?.input ?? entry.input_modalities;
+  const explicitList = firstNonEmptyStringArray([
+    entry.architecture?.input_modalities,
+    entry.modalities?.input,
+    entry.input_modalities,
+  ]);
 
-  if (explicitList && explicitList.length > 0) {
+  if (explicitList !== undefined) {
     const hasImage = explicitList.some(isImageModalityToken);
     return hasImage ? [InputModality.Text, InputModality.Image] : [InputModality.Text];
   }
@@ -141,9 +161,12 @@ export function isChatCapableRemoteModel(
     return false;
   }
 
-  const outputModalities =
-    entry.architecture?.output_modalities ?? entry.modalities?.output ?? entry.output_modalities;
-  if (outputModalities && outputModalities.length > 0) {
+  const outputModalities = firstNonEmptyStringArray([
+    entry.architecture?.output_modalities,
+    entry.modalities?.output,
+    entry.output_modalities,
+  ]);
+  if (outputModalities !== undefined) {
     if (!outputModalities.some(isTextModalityToken)) {
       return false;
     }
@@ -185,7 +208,7 @@ function isFreeModelId(id: string): boolean {
 /**
  * Map a single remote `/v1/models` entry to a Pi `Model<Api>` and report which of the
  * 4 tracked metadata fields (`contextWindow`, `maxTokens`, `reasoning`, `input`)
- * fell back to hardcoded defaults (neither remote nor built-in catalog nor `modelOverrides`).
+ * fell back to hardcoded defaults.
  */
 export function mapRemoteModelEntryWithFallbacks(
   entry: RemoteModelEntry,
@@ -197,8 +220,8 @@ export function mapRemoteModelEntryWithFallbacks(
     collectCanonicalIds(entry),
     preferredProvider,
   );
-  const overrides = new Set(options.overriddenFieldsByModel?.[entry.id] ?? []);
-  const fallbackFields: FallbackMetadataField[] = [];
+  const overrides = new Set(options.overriddenFieldsByModel?.get(entry.id) ?? []);
+  const rawFallbackFields: FallbackMetadataField[] = [];
 
   const remoteName = entry.name?.trim() || entry.display_name?.trim();
   const name = remoteName || builtin?.name || entry.id;
@@ -212,12 +235,8 @@ export function mapRemoteModelEntryWithFallbacks(
     entry.max_input_tokens,
     entry.limit?.input,
   ]);
-  if (
-    remoteContextWindow === undefined &&
-    builtin?.contextWindow === undefined &&
-    !overrides.has(FallbackMetadataField.ContextWindow)
-  ) {
-    fallbackFields.push(FallbackMetadataField.ContextWindow);
+  if (remoteContextWindow === undefined && builtin?.contextWindow === undefined) {
+    rawFallbackFields.push(FallbackMetadataField.ContextWindow);
   }
   const contextWindow = remoteContextWindow ?? builtin?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
 
@@ -229,23 +248,15 @@ export function mapRemoteModelEntryWithFallbacks(
     entry.max_tokens,
     entry.limit?.output,
   ]);
-  if (
-    remoteMaxTokens === undefined &&
-    builtin?.maxTokens === undefined &&
-    !overrides.has(FallbackMetadataField.MaxTokens)
-  ) {
-    fallbackFields.push(FallbackMetadataField.MaxTokens);
+  if (remoteMaxTokens === undefined && builtin?.maxTokens === undefined) {
+    rawFallbackFields.push(FallbackMetadataField.MaxTokens);
   }
   const rawMaxTokens = remoteMaxTokens ?? builtin?.maxTokens ?? DEFAULT_MAX_TOKENS;
   const maxTokens = Math.min(rawMaxTokens, contextWindow);
 
   const remoteInput = extractInputModalities(entry);
-  if (
-    remoteInput === undefined &&
-    builtin === undefined &&
-    !overrides.has(FallbackMetadataField.Input)
-  ) {
-    fallbackFields.push(FallbackMetadataField.Input);
+  if (remoteInput === undefined && builtin === undefined) {
+    rawFallbackFields.push(FallbackMetadataField.Input);
   }
   const input: ModelInputModality[] = remoteInput
     ? [...remoteInput]
@@ -254,12 +265,8 @@ export function mapRemoteModelEntryWithFallbacks(
       : [InputModality.Text];
 
   const remoteThinking = deriveThinkingCapabilities(entry);
-  if (
-    remoteThinking.reasoning === undefined &&
-    builtin === undefined &&
-    !overrides.has(FallbackMetadataField.Reasoning)
-  ) {
-    fallbackFields.push(FallbackMetadataField.Reasoning);
+  if (remoteThinking.reasoning === undefined && builtin === undefined) {
+    rawFallbackFields.push(FallbackMetadataField.Reasoning);
   }
   const reasoning = remoteThinking.reasoning ?? builtin?.reasoning ?? false;
   const thinkingLevelMap =
@@ -269,6 +276,8 @@ export function mapRemoteModelEntryWithFallbacks(
   const remoteCost = extractModelCost(entry);
   const cost =
     remoteCost ?? (isFreeModelId(entry.id) ? ZERO_MODEL_COST : (builtin?.cost ?? ZERO_MODEL_COST));
+
+  const fallbackFields = rawFallbackFields.filter((field) => !overrides.has(field));
 
   return {
     model: {
@@ -284,6 +293,7 @@ export function mapRemoteModelEntryWithFallbacks(
       contextWindow,
       maxTokens,
     },
+    rawFallbackFields,
     fallbackFields,
   };
 }
@@ -302,7 +312,7 @@ export function mapRemoteModelEntry(
 
 /**
  * Filter, deduplicate, and map a list of remote `/v1/models` entries into Pi chat models
- * alongside a structured fallback report for any models that fell back to hardcoded defaults.
+ * alongside raw and override-filtered fallback diagnostics.
  */
 export function mapRemoteModelsWithFallbacks(
   entries: readonly RemoteModelEntry[],
@@ -310,7 +320,7 @@ export function mapRemoteModelsWithFallbacks(
 ): MappedRemoteModelsWithFallbacks {
   const seenIds = new Set<string>();
   const models: Model<Api>[] = [];
-  const fallbackEntries: ModelMetadataFallback[] = [];
+  const rawFallbacks: ModelMetadataFallback[] = [];
   const preferredProvider = options.builtinCatalog.inferProviderFromBaseUrl(options.baseUrl);
   const chatContext: ChatCapabilityContext = {
     builtinCatalog: options.builtinCatalog,
@@ -327,17 +337,24 @@ export function mapRemoteModelsWithFallbacks(
     seenIds.add(entry.id);
     const mapped = mapRemoteModelEntryWithFallbacks(entry, options);
     models.push(mapped.model);
-    if (mapped.fallbackFields.length > 0) {
-      fallbackEntries.push({
+    if (mapped.rawFallbackFields.length > 0) {
+      const hasMaxTokens = mapped.rawFallbackFields.includes(FallbackMetadataField.MaxTokens);
+      rawFallbacks.push({
         modelId: mapped.model.id,
-        fields: mapped.fallbackFields,
+        fields: mapped.rawFallbackFields,
+        ...(hasMaxTokens ? { effectiveMaxTokens: mapped.model.maxTokens } : {}),
       });
     }
   }
 
-  const fallbackReport = buildProviderFallbackReport(options.providerId, fallbackEntries);
+  const fallbackReport = deriveFallbackReportWithOverrides(
+    options.providerId,
+    rawFallbacks,
+    options.overriddenFieldsByModel,
+  );
   return {
     models,
+    rawFallbacks,
     ...(fallbackReport !== undefined ? { fallbackReport } : {}),
   };
 }

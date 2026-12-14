@@ -6,11 +6,14 @@ export {
 } from "./_builtin-catalog.js";
 export { ConfigValueKind, FallbackMetadataField, KnownWireApi } from "./_enums.js";
 export {
-  filterReportByModelOverrides,
+  deriveFallbackReportWithOverrides,
+  type FormatFallbackDetailsOptions,
   formatFallbackDetailsReport,
   formatProviderFallbackWarning,
+  type ModelMetadataFallback,
   type ProviderFallbackReport,
   parseRefreshCommandArgs,
+  sanitizeDisplayToken,
 } from "./_fallbacks.js";
 export { mapRemoteModels, mapRemoteModelsWithFallbacks } from "./_mapper.js";
 export {

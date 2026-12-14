@@ -1,11 +1,16 @@
 import { type ModelsRefreshResult, ModelsError, type Provider } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { formatFallbackDetailsReport, parseRefreshCommandArgs } from "../core/index.js";
+import {
+  formatFallbackDetailsReport,
+  parseRefreshCommandArgs,
+  sanitizeDisplayToken,
+} from "../core/index.js";
 import { getBuiltinProviderIdSet } from "./_builtin-providers.js";
 import { loadEligibleProviderById, loadEligibleProviders } from "./_config-loader.js";
 import {
   createFallbackDiagnosticsStore,
   type FallbackDiagnosticsStore,
+  type SessionMode,
 } from "./_fallback-diagnostics.js";
 import { createDynamicModelsProvider } from "./_provider-factory.js";
 
@@ -14,6 +19,7 @@ const MANUAL_REFRESH_TIMEOUT_MS = 30_000;
 
 export interface NotificationContext {
   readonly hasUI: boolean;
+  readonly mode?: SessionMode;
   readonly ui: {
     notify(message: string, type?: "info" | "warning" | "error"): void;
   };
@@ -78,6 +84,10 @@ function splitTargetProviders(
   }
 
   return { valid, unknown };
+}
+
+function formatTokenList(values: readonly string[]): string {
+  return values.map((v) => sanitizeDisplayToken(v)).join(", ");
 }
 
 /**
@@ -190,10 +200,14 @@ export function registerDynamicModelsExtension(
     diagnostics.clearAll();
   });
 
+  // Bind session UI & mode on session_start so delayed background refreshes push
+  // deduplicated warnings immediately when they complete.
+  host.onLifecycleEvent("session_start", (ctx) => {
+    diagnostics.bindSessionUi(ctx);
+  });
   const notifyOnLifecycleEvent = (ctx: NotificationContext): void => {
     flushUiFallbackWarnings(ctx);
   };
-  host.onLifecycleEvent("session_start", notifyOnLifecycleEvent);
   host.onLifecycleEvent("model_select", notifyOnLifecycleEvent);
   host.onLifecycleEvent("before_agent_start", notifyOnLifecycleEvent);
 
@@ -203,14 +217,24 @@ export function registerDynamicModelsExtension(
     handler: async (args, ctx) => {
       const parsedArgs = parseRefreshCommandArgs(args);
 
+      if (parsedArgs.unknownFlags.length > 0) {
+        const message = `Unknown option(s): ${formatTokenList(parsedArgs.unknownFlags)}. Supported: --fallbacks.`;
+        if (ctx.hasUI) {
+          ctx.ui.notify(message, "warning");
+        } else {
+          diagnostics.emitStderrLine(`[pi-dynamic-models] ${message}`);
+        }
+        return;
+      }
+
       if (parsedArgs.showFallbacks) {
         const currentIds = [...registeredIds];
         const { valid, unknown } = splitTargetProviders(parsedArgs.providerIds, currentIds);
         if (unknown.length > 0 && valid.length === 0) {
           const message =
             currentIds.length > 0
-              ? `Unknown dynamic provider(s): ${unknown.join(", ")}. Registered: ${currentIds.join(", ")}.`
-              : `Unknown dynamic provider(s): ${unknown.join(", ")}. No dynamic providers registered.`;
+              ? `Unknown dynamic provider(s): ${formatTokenList(unknown)}. Registered: ${formatTokenList(currentIds)}.`
+              : `Unknown dynamic provider(s): ${formatTokenList(unknown)}. No dynamic providers registered.`;
           if (ctx.hasUI) {
             ctx.ui.notify(message, "warning");
           } else {
@@ -220,10 +244,15 @@ export function registerDynamicModelsExtension(
         }
 
         const filterIds = parsedArgs.providerIds.length > 0 ? valid : undefined;
+        const scopeIds = filterIds ?? currentIds;
         const reports = diagnostics.getReports(filterIds);
-        let details = formatFallbackDetailsReport(reports, filterIds);
+        const unobservedProviderIds = diagnostics.getUnobservedProviders(scopeIds);
+        let details = formatFallbackDetailsReport(reports, {
+          ...(filterIds !== undefined ? { requestedProviderIds: filterIds } : {}),
+          ...(unobservedProviderIds.length > 0 ? { unobservedProviderIds } : {}),
+        });
         if (unknown.length > 0) {
-          details = `${details}\nIgnored unknown provider(s): ${unknown.join(", ")}.`;
+          details = `${details}\nIgnored unknown provider(s): ${formatTokenList(unknown)}.`;
         }
 
         if (ctx.hasUI) {
@@ -250,7 +279,7 @@ export function registerDynamicModelsExtension(
       if (unknown.length > 0 && valid.length === 0) {
         if (ctx.hasUI) {
           ctx.ui.notify(
-            `Unknown dynamic provider(s): ${unknown.join(", ")}. Registered: ${currentRegistered.join(", ")}.`,
+            `Unknown dynamic provider(s): ${formatTokenList(unknown)}. Registered: ${formatTokenList(currentRegistered)}.`,
             "warning",
           );
         }
@@ -268,42 +297,49 @@ export function registerDynamicModelsExtension(
         });
       }
 
-      const result = await ctx.modelRegistry.refresh({
-        providers: valid,
-        allowNetwork: true,
-        force: true,
-        signal: refreshSignal,
-      });
+      diagnostics.suspendUiPush();
+      try {
+        const result = await ctx.modelRegistry.refresh({
+          providers: valid,
+          allowNetwork: true,
+          force: true,
+          signal: refreshSignal,
+        });
 
-      if (!ctx.hasUI) {
-        return;
-      }
-
-      if (result.aborted) {
-        ctx.ui.notify("Dynamic model refresh was cancelled.", "warning");
-        return;
-      }
-
-      const summaryParts: string[] = [];
-      for (const providerId of valid) {
-        const error = result.errors.get(providerId);
-        if (error !== undefined) {
-          summaryParts.push(`${providerId}: failed (${formatSafeRefreshError(error)})`);
-        } else {
-          const count = ctx.modelRegistry
-            .getAll()
-            .filter((model) => model.provider === providerId).length;
-          summaryParts.push(`${providerId}: ${count} models`);
+        if (!ctx.hasUI) {
+          return;
         }
-      }
 
-      if (unknown.length > 0) {
-        summaryParts.push(`ignored unknown: ${unknown.join(", ")}`);
-      }
+        if (result.aborted) {
+          ctx.ui.notify("Dynamic model refresh was cancelled.", "warning");
+          return;
+        }
 
-      const level = result.errors.size > 0 ? "warning" : "info";
-      ctx.ui.notify(`Models refreshed — ${summaryParts.join("; ")}`, level);
-      flushUiFallbackWarnings(ctx, valid, true);
+        const summaryParts: string[] = [];
+        for (const providerId of valid) {
+          const error = result.errors.get(providerId);
+          if (error !== undefined) {
+            summaryParts.push(
+              `${sanitizeDisplayToken(providerId)}: failed (${formatSafeRefreshError(error)})`,
+            );
+          } else {
+            const count = ctx.modelRegistry
+              .getAll()
+              .filter((model) => model.provider === providerId).length;
+            summaryParts.push(`${sanitizeDisplayToken(providerId)}: ${count} models`);
+          }
+        }
+
+        if (unknown.length > 0) {
+          summaryParts.push(`ignored unknown: ${formatTokenList(unknown)}`);
+        }
+
+        const level = result.errors.size > 0 ? "warning" : "info";
+        ctx.ui.notify(`Models refreshed — ${summaryParts.join("; ")}`, level);
+        flushUiFallbackWarnings(ctx, valid, true);
+      } finally {
+        diagnostics.resumeUiPush();
+      }
     },
   });
 }

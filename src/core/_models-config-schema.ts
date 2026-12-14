@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { FallbackMetadataField, KnownWireApi } from "./_enums.js";
+import { FallbackMetadataField, InputModality, KnownWireApi } from "./_enums.js";
 import { stripJsonc } from "./_jsonc.js";
 
 const StaticModelMarkerSchema = z.looseObject({
@@ -7,10 +7,10 @@ const StaticModelMarkerSchema = z.looseObject({
 });
 
 const ModelOverrideMarkerSchema = z.looseObject({
-  contextWindow: z.number().optional(),
-  maxTokens: z.number().optional(),
+  contextWindow: z.number().positive().optional(),
+  maxTokens: z.number().positive().optional(),
   reasoning: z.boolean().optional(),
-  input: z.array(z.string()).optional(),
+  input: z.array(z.enum(InputModality)).optional(),
 });
 
 const ProviderConfigEntrySchema = z.looseObject({
@@ -37,7 +37,7 @@ export interface EligibleProviderConfig {
   readonly api: string;
   readonly headers?: Readonly<Record<string, string>>;
   readonly authHeader: boolean;
-  readonly overriddenFieldsByModel?: Readonly<Record<string, readonly FallbackMetadataField[]>>;
+  readonly overriddenFieldsByModel?: ReadonlyMap<string, readonly FallbackMetadataField[]>;
 }
 
 export enum ModelsConfigParseErrorKind {
@@ -53,13 +53,12 @@ const RADIUS_OAUTH = "radius";
 
 function extractOverriddenFieldsByModel(
   modelOverrides: z.infer<typeof ProviderConfigEntrySchema>["modelOverrides"],
-): Readonly<Record<string, readonly FallbackMetadataField[]>> | undefined {
+): ReadonlyMap<string, readonly FallbackMetadataField[]> | undefined {
   if (modelOverrides === undefined) {
     return undefined;
   }
 
-  const byModel: Record<string, readonly FallbackMetadataField[]> = {};
-  let hasAny = false;
+  const byModel = new Map<string, readonly FallbackMetadataField[]>();
 
   for (const [modelId, override] of Object.entries(modelOverrides)) {
     const fields: FallbackMetadataField[] = [];
@@ -76,12 +75,11 @@ function extractOverriddenFieldsByModel(
       fields.push(FallbackMetadataField.Input);
     }
     if (fields.length > 0) {
-      byModel[modelId] = fields;
-      hasAny = true;
+      byModel.set(modelId, fields);
     }
   }
 
-  return hasAny ? byModel : undefined;
+  return byModel.size > 0 ? byModel : undefined;
 }
 
 export function parseModelsConfigJsonc(rawContent: string): ModelsConfigParseResult {

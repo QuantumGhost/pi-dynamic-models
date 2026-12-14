@@ -167,13 +167,15 @@ export function createDynamicModelsProvider(
       // headers, and authHeader are atomically consistent with the latest config.
       const activeConfig = readActiveConfig();
       if (activeConfig === undefined) {
-        deps.diagnostics?.clearProvider(initialConfig.id);
-        await context.publish({
+        const published = await context.publish({
           persist: null,
           update: () => {
             models = [];
           },
         });
+        if (published) {
+          deps.diagnostics?.clearProvider(initialConfig.id);
+        }
         return;
       }
 
@@ -198,6 +200,13 @@ export function createDynamicModelsProvider(
         if (!published) {
           return;
         }
+        if (!restoreResult.matchesSource) {
+          deps.diagnostics?.clearProvider(activeConfig.id);
+        } else {
+          deps.diagnostics?.applyOverrides(activeConfig.id, activeConfig.overriddenFieldsByModel);
+        }
+      } else {
+        deps.diagnostics?.applyOverrides(activeConfig.id, activeConfig.overriddenFieldsByModel);
       }
 
       if (!context.allowNetwork || context.signal.aborted) {
@@ -250,10 +259,9 @@ export function createDynamicModelsProvider(
             `Unexpected HTTP 304 without cached models for provider "${activeConfig.id}"`,
           );
         }
-        deps.diagnostics?.applyOverrides(activeConfig.id, activeConfig.overriddenFieldsByModel);
         const etag = fetchResult.etag ?? context.stored?.etag;
         const lastModified = fetchResult.lastModified ?? context.stored?.lastModified;
-        await context.publish({
+        const published = await context.publish({
           persist: {
             models: restoredModels,
             checkedAt: now(),
@@ -264,6 +272,9 @@ export function createDynamicModelsProvider(
             models = restoredModels;
           },
         });
+        if (published) {
+          deps.diagnostics?.applyOverrides(activeConfig.id, activeConfig.overriddenFieldsByModel);
+        }
         return;
       }
 
@@ -282,7 +293,7 @@ export function createDynamicModelsProvider(
         return;
       }
 
-      await context.publish({
+      const published = await context.publish({
         persist: {
           models: mapped.models,
           checkedAt: now(),
@@ -295,7 +306,13 @@ export function createDynamicModelsProvider(
           models = mapped.models;
         },
       });
-      deps.diagnostics?.record(activeConfig.id, mapped.fallbackReport);
+      if (published) {
+        deps.diagnostics?.recordLiveRefresh(
+          activeConfig.id,
+          mapped.rawFallbacks,
+          activeConfig.overriddenFieldsByModel,
+        );
+      }
     },
     stream: (model, context, options) => streamWithApi(model, context, options),
     streamSimple: (model, context, options) => streamSimpleWithApi(model, context, options),

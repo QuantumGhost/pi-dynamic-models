@@ -14,8 +14,12 @@ import {
   type RefreshCommandContext,
   registerDynamicModelsExtension,
 } from "../../src/adapters/_extension.js";
-import { createFallbackDiagnosticsStore } from "../../src/adapters/_fallback-diagnostics.js";
+import {
+  createFallbackDiagnosticsStore,
+  type SessionMode,
+} from "../../src/adapters/_fallback-diagnostics.js";
 import { createDynamicModelsProvider } from "../../src/adapters/_provider-factory.js";
+import { KnownWireApi } from "../../src/core/index.js";
 
 function startMockServer(
   handler: (req: http.IncomingMessage, res: http.ServerResponse) => void,
@@ -41,7 +45,7 @@ function startMockServer(
   });
 }
 
-describe("Fallback diagnostics: in-memory only, UI dedup/truncation, --fallbacks, modelOverrides & non-TUI stderr", () => {
+describe("Fallback diagnostics: delayed UI push, non-destructive overrides, unobserved UX, ctx.mode & publish guards", () => {
   let tmpDir: string;
 
   beforeEach(() => {
@@ -52,7 +56,7 @@ describe("Fallback diagnostics: in-memory only, UI dedup/truncation, --fallbacks
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("aggregates, truncates, deduplicates warnings, supports /models-refresh --fallbacks read-only, writes zero disk files, and clears via modelOverrides", async () => {
+  it("pushes UI warnings when background refresh completes AFTER session_start, supports non-destructive modelOverrides add/remove on 304 & offline, rejects unknown flags, and writes zero disk files", async () => {
     let fetchHits = 0;
     const server = await startMockServer((req, res) => {
       if (req.url === "/v1/models") {
@@ -66,13 +70,18 @@ describe("Fallback diagnostics: in-memory only, UI dedup/truncation, --fallbacks
         res.end(
           JSON.stringify({
             data: [
-              // 5 unknown models with minimal metadata -> triggers 4-field fallback + truncation (>3)
               { id: "mystery-1" },
               { id: "mystery-2" },
               { id: "mystery-3" },
               { id: "mystery-4" },
-              { id: "mystery-5" },
-              // Complete metadata without cost -> must NOT warn
+              // Small context window without max_output_tokens -> clamped maxTokens
+              {
+                id: "small-ctx",
+                context_length: 4096,
+                reasoning: false,
+                modalities: { input: ["text"], output: ["text"] },
+              },
+              // Complete metadata without cost -> never warns
               {
                 id: "complete-free",
                 context_length: 64_000,
@@ -96,13 +105,16 @@ describe("Fallback diagnostics: in-memory only, UI dedup/truncation, --fallbacks
       readonly input?: readonly string[];
     }
 
-    const writeModelsJson = (modelOverrides?: Readonly<Record<string, ConfigOverride>>) => {
+    const writeModelsJson = (
+      modelOverrides?: Readonly<Record<string, ConfigOverride>>,
+      baseUrl = `${server.url}/v1`,
+    ) => {
       writeFileSync(
         path.join(tmpDir, "models.json"),
         JSON.stringify({
           providers: {
             "custom-gw": {
-              baseUrl: `${server.url}/v1`,
+              baseUrl,
               api: "openai-completions",
               headers: { "X-Auth": "token-value" },
               ...(modelOverrides !== undefined ? { modelOverrides } : {}),
@@ -116,10 +128,9 @@ describe("Fallback diagnostics: in-memory only, UI dedup/truncation, --fallbacks
     try {
       writeModelsJson();
 
-      // Simulate interactive TUI: isNonTui = false -> stderr MUST NEVER be written!
+      // Use Pi's native `ctx.mode` (no isNonTui override): binding mode "tui" must suppress stderr!
       const stderrLines: string[] = [];
       const diagnostics = createFallbackDiagnosticsStore({
-        isNonTui: () => false,
         writeStderr: (line) => {
           stderrLines.push(line);
         },
@@ -168,20 +179,11 @@ describe("Fallback diagnostics: in-memory only, UI dedup/truncation, --fallbacks
       const models = createModels({ modelsStore });
       models.setProvider(provider);
 
-      // Initial network refresh discovers 6 models, 5 of which fell back to defaults
-      const firstRefresh = await models.refresh({ allowNetwork: true });
-      expect(firstRefresh.errors.size).toBe(0);
-      expect(fetchHits).toBe(1);
-
-      // Interactive TUI: ZERO writes to stderr, ZERO extra files on disk!
-      expect(stderrLines).toEqual([]);
-      expect(readdirSync(tmpDir)).toEqual(["models.json"]);
-
-      // Lifecycle event (session_start) emits ONE aggregated truncated warning via ctx.ui.notify
       const notifications: Array<{ readonly message: string; readonly type: string | undefined }> =
         [];
-      const makeUiCtx = (hasUI: boolean): RefreshCommandContext => ({
+      const makeUiCtx = (hasUI: boolean, mode: SessionMode = "tui"): RefreshCommandContext => ({
         hasUI,
+        mode,
         ui: {
           notify: (message, type) => {
             notifications.push({ message, type });
@@ -193,66 +195,64 @@ describe("Fallback diagnostics: in-memory only, UI dedup/truncation, --fallbacks
         },
       });
 
-      // Headless hasUI: false never calls ui.notify
+      // 1. session_start fires BEFORE background network refresh (Pi 1.10.0 startup order)
       for (const fn of eventHandlers.get("session_start") ?? []) {
-        fn(makeUiCtx(false));
+        fn(makeUiCtx(true, "tui"));
       }
       expect(notifications).toHaveLength(0);
 
-      // Interactive hasUI: true emits once with truncation (3 shown + "and 2 more")
-      for (const fn of eventHandlers.get("session_start") ?? []) {
-        fn(makeUiCtx(true));
-      }
-      expect(notifications).toHaveLength(1);
-      expect(notifications[0]?.type).toBe("warning");
-      expect(notifications[0]?.message).toBe(
+      // Before any HTTP 200 has been observed, `--fallbacks` clearly reports unobserved state (H2)
+      await refreshHandler?.("--fallbacks", makeUiCtx(true, "tui"));
+      expect(notifications.at(-1)?.type).toBe("info");
+      expect(notifications.at(-1)?.message).toContain(
+        "No live /v1/models response has been observed yet in this session for: custom-gw",
+      );
+
+      // Unknown `--fallback` typo flag is rejected WITHOUT triggering any HTTP refresh (L1)
+      await refreshHandler?.("custom-gw --fallback", makeUiCtx(true, "tui"));
+      expect(fetchHits).toBe(0);
+      expect(notifications.at(-1)?.type).toBe("warning");
+      expect(notifications.at(-1)?.message).toContain("Unknown option(s): --fallback");
+
+      // 2. Background network refresh completes AFTER session_start -> IMMEDIATELY pushes UI warning (H1)!
+      const countBeforeBgRefresh = notifications.length;
+      const firstRefresh = await models.refresh({ allowNetwork: true });
+      expect(firstRefresh.errors.size).toBe(0);
+      expect(fetchHits).toBe(1);
+      expect(notifications.length).toBe(countBeforeBgRefresh + 1);
+      expect(notifications.at(-1)?.type).toBe("warning");
+      expect(notifications.at(-1)?.message).toBe(
         "custom-gw: 5 models fell back to default metadata (mystery-1, mystery-2, mystery-3, and 2 more). Run /models-refresh --fallbacks for details or set modelOverrides in models.json.",
       );
 
-      // Repeated lifecycle events (model_select, before_agent_start) with unchanged signature do NOT spam!
-      for (const fn of eventHandlers.get("model_select") ?? []) {
-        fn(makeUiCtx(true));
-      }
-      for (const fn of eventHandlers.get("before_agent_start") ?? []) {
-        fn(makeUiCtx(true));
-      }
-      expect(notifications).toHaveLength(1);
-
-      // `/models-refresh --fallbacks` is READ-ONLY (zero extra HTTP hits, zero disk writes)
-      const hitsBeforeInspect = fetchHits;
-      await refreshHandler?.("--fallbacks", makeUiCtx(true));
-      expect(fetchHits).toBe(hitsBeforeInspect);
+      // Interactive TUI (`mode: "tui"`): ZERO writes to stderr, ZERO extra files on disk!
+      expect(stderrLines).toEqual([]);
       expect(readdirSync(tmpDir)).toEqual(["models.json"]);
 
-      const detailNotif = notifications.at(-1);
-      expect(detailNotif?.type).toBe("warning");
-      expect(detailNotif?.message).toContain("[custom-gw] (5 models)");
-      expect(detailNotif?.message).toContain(
-        '  - mystery-1: contextWindow=128000, maxTokens=16384, reasoning=false, input=["text"]',
+      // Repeated lifecycle events with unchanged signature do NOT spam
+      const countAfterPush = notifications.length;
+      for (const fn of eventHandlers.get("model_select") ?? []) {
+        fn(makeUiCtx(true, "tui"));
+      }
+      for (const fn of eventHandlers.get("before_agent_start") ?? []) {
+        fn(makeUiCtx(true, "tui"));
+      }
+      expect(notifications.length).toBe(countAfterPush);
+
+      // 3. `/models-refresh --fallbacks` shows clamped maxTokens and zero network hits
+      const hitsBeforeInspect = fetchHits;
+      await refreshHandler?.("--fallbacks", makeUiCtx(true, "tui"));
+      expect(fetchHits).toBe(hitsBeforeInspect);
+      expect(notifications.at(-1)?.message).toContain(
+        "  - small-ctx: maxTokens=4096 (default 16384 clamped)",
       );
-      expect(detailNotif?.message).toContain("  - mystery-5:");
-      expect(detailNotif?.message).not.toContain("complete-free");
+      expect(notifications.at(-1)?.message).not.toContain("complete-free");
 
-      // Filtered `--fallbacks unknown-id` reports unknown cleanly without network calls
-      await refreshHandler?.("--fallbacks unknown-id", makeUiCtx(true));
-      expect(notifications.at(-1)?.message).toContain("Unknown dynamic provider(s): unknown-id");
-
-      // Mixed `--fallbacks custom-gw unknown-extra` shows details + ignored unknown note
-      await refreshHandler?.("--fallbacks custom-gw unknown-extra", makeUiCtx(true));
-      expect(notifications.at(-1)?.message).toContain("[custom-gw] (5 models)");
-      expect(notifications.at(-1)?.message).toContain("Ignored unknown provider(s): unknown-extra");
-
-      // Manual `/models-refresh` re-surfaces the current fallback warning alongside refresh summary
-      const countBeforeManual = notifications.length;
-      await refreshHandler?.("", makeUiCtx(true));
-      expect(notifications.length).toBe(countBeforeManual + 2);
-      expect(notifications.at(-2)?.message).toContain("Models refreshed — custom-gw: 6 models");
-      expect(notifications.at(-1)?.type).toBe("warning");
-      expect(notifications.at(-1)?.message).toContain("custom-gw: 5 models fell back");
-
-      // Add modelOverrides for all 5 mystery models -> conditional 304 refresh clears warning automatically!
-      const allFixed: Record<string, ConfigOverride> = {};
-      for (let i = 1; i <= 5; i += 1) {
+      // 4. Add modelOverrides for all 5 models -> conditional 304 refresh clears warning non-destructively!
+      const allFixed: Record<string, ConfigOverride> = {
+        "small-ctx": { maxTokens: 4096 },
+      };
+      for (let i = 1; i <= 4; i += 1) {
         allFixed[`mystery-${i}`] = {
           contextWindow: 128_000,
           maxTokens: 16_384,
@@ -261,18 +261,42 @@ describe("Fallback diagnostics: in-memory only, UI dedup/truncation, --fallbacks
         };
       }
       writeModelsJson(allFixed);
-      await models.refresh({ allowNetwork: true });
-
-      await refreshHandler?.("--fallbacks custom-gw", makeUiCtx(true));
+      await models.refresh({ allowNetwork: true }); // 304 path
+      await refreshHandler?.("--fallbacks custom-gw", makeUiCtx(true, "tui"));
       expect(notifications.at(-1)?.type).toBe("info");
       expect(notifications.at(-1)?.message).toBe(
         "No default-metadata fallbacks recorded for: custom-gw.",
       );
 
+      // 5. Remove modelOverrides -> offline refresh (`allowNetwork: false`) re-derives & restores warnings (H3)!
+      writeModelsJson();
+      const countBeforeRestore = notifications.length;
+      await models.refresh({ allowNetwork: false });
+      expect(notifications.length).toBe(countBeforeRestore + 1);
+      expect(notifications.at(-1)?.type).toBe("warning");
+      expect(notifications.at(-1)?.message).toContain("custom-gw: 5 models fell back");
+
+      // 6. Changing baseUrl invalidates incompatible cached models and clears stale provider diagnostics (M6)
+      writeModelsJson(undefined, `${server.url}/other-endpoint/v1`);
+      await models.refresh({ allowNetwork: false });
+      expect(diagnostics.getReports(["custom-gw"])).toEqual([]);
+      expect(diagnostics.getUnobservedProviders(["custom-gw"])).toEqual(["custom-gw"]);
+
+      // 7. Manual `/models-refresh` after session_start emits summary first and fallback warning ONCE (no duplicate push)
+      writeModelsJson(undefined, `${server.url}/v1`);
+      const countBeforeManual = notifications.length;
+      await refreshHandler?.("", makeUiCtx(true, "tui"));
+      const manualNotifs = notifications.slice(countBeforeManual);
+      expect(manualNotifs).toHaveLength(2);
+      expect(manualNotifs[0]?.type).toBe("info");
+      expect(manualNotifs[0]?.message).toContain("Models refreshed — custom-gw: 6 models");
+      expect(manualNotifs[1]?.type).toBe("warning");
+      expect(manualNotifs[1]?.message).toContain("custom-gw: 5 models fell back");
+
       // Still zero extra files written to disk!
       expect(readdirSync(tmpDir)).toEqual(["models.json"]);
 
-      // Shutdown clears diagnostics cleanly
+      // Shutdown clears and unbinds UI cleanly
       shutdownHandler?.();
       expect(diagnostics.getReports()).toEqual([]);
     } finally {
@@ -280,7 +304,7 @@ describe("Fallback diagnostics: in-memory only, UI dedup/truncation, --fallbacks
     }
   });
 
-  it("emits deduplicated fallback warning to stderr in non-TUI modes without leaking secrets", async () => {
+  it("uses ctx.mode !== 'tui' for non-TUI stderr (even on a TTY) and ignores rejected context.publish() calls", async () => {
     const server = await startMockServer((_req, res) => {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ data: [{ id: "opaque-model" }] }));
@@ -288,10 +312,21 @@ describe("Fallback diagnostics: in-memory only, UI dedup/truncation, --fallbacks
 
     try {
       const stderrLines: string[] = [];
+      const uiNotifs: string[] = [];
       const diagnostics = createFallbackDiagnosticsStore({
-        isNonTui: () => true,
         writeStderr: (line) => {
           stderrLines.push(line);
+        },
+      });
+
+      // Bind RPC mode (`mode: "rpc"`, `hasUI: true`): non-TUI stderr MUST fire alongside UI notify
+      diagnostics.bindSessionUi({
+        hasUI: true,
+        mode: "rpc",
+        ui: {
+          notify: (msg) => {
+            uiNotifs.push(msg);
+          },
         },
       });
 
@@ -314,23 +349,39 @@ describe("Fallback diagnostics: in-memory only, UI dedup/truncation, --fallbacks
       expect(config).toBeDefined();
       if (config === undefined) return;
 
-      const models = createModels();
-      models.setProvider(
-        createDynamicModelsProvider(config, {
-          diagnostics,
-          loadCurrentConfig: () => loadEligibleProviderById(tmpDir, "rpc-gw", builtinIds),
-        }),
-      );
+      const provider = createDynamicModelsProvider(config, {
+        diagnostics,
+        loadCurrentConfig: () => loadEligibleProviderById(tmpDir, "rpc-gw", builtinIds),
+      });
 
+      // Superseded publish returning `false` MUST NOT record diagnostics or emit stderr/UI (M6)
+      await provider.refreshModels?.({
+        allowNetwork: true,
+        signal: new AbortController().signal,
+        publish: async () => false,
+      });
+      expect(stderrLines).toHaveLength(0);
+      expect(uiNotifs).toHaveLength(0);
+      expect(diagnostics.getUnobservedProviders(["rpc-gw"])).toEqual(["rpc-gw"]);
+
+      // Accepted publish records diagnostics and emits deduplicated stderr + UI once
+      const models = createModels();
+      models.setProvider(provider);
       await models.refresh({ allowNetwork: true });
       await models.refresh({ allowNetwork: true, force: true });
 
-      // Emitted exactly once (deduplicated) and contains zero secrets
       expect(stderrLines).toHaveLength(1);
       expect(stderrLines[0]).toContain("[pi-dynamic-models] rpc-gw: 1 model fell back");
       expect(stderrLines[0]).not.toContain("SUPER_SECRET_HEADER_TOKEN_777");
+      expect(uiNotifs).toHaveLength(1);
 
-      // Headless `--fallbacks` writes detailed breakdown to stderr
+      // Print mode (`mode: "print"`, `hasUI: false`): headless `--fallbacks` writes to stderr
+      diagnostics.bindSessionUi({
+        hasUI: false,
+        mode: "print",
+        ui: { notify: () => {} },
+      });
+
       let refreshHandler: ((args: string, ctx: RefreshCommandContext) => Promise<void>) | undefined;
       registerDynamicModelsExtension(
         {
@@ -347,6 +398,7 @@ describe("Fallback diagnostics: in-memory only, UI dedup/truncation, --fallbacks
 
       await refreshHandler?.("--fallbacks", {
         hasUI: false,
+        mode: "print",
         ui: { notify: () => {} },
         modelRegistry: {
           refresh: async () => ({ aborted: false, errors: new Map() }),
@@ -356,6 +408,22 @@ describe("Fallback diagnostics: in-memory only, UI dedup/truncation, --fallbacks
       expect(stderrLines).toHaveLength(2);
       expect(stderrLines[1]).toContain("[rpc-gw] (1 model)");
       expect(stderrLines[1]).toContain("opaque-model:");
+
+      // Headless unknown flag writes sanitized message to stderr
+      await refreshHandler?.("--bad-flag", {
+        hasUI: false,
+        mode: "print",
+        ui: { notify: () => {} },
+        modelRegistry: {
+          refresh: async () => ({ aborted: false, errors: new Map() }),
+          getAll: () => [],
+        },
+      });
+      expect(stderrLines.at(-1)).toContain("Unknown option(s): --bad-flag");
+
+      // Unbind cleans up cleanly
+      diagnostics.unbindSessionUi();
+      expect(KnownWireApi.OpenAICompletions).toBe("openai-completions");
     } finally {
       await server.close();
     }

@@ -1,15 +1,27 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+  deriveFallbackReportWithOverrides,
   type FallbackMetadataField,
-  filterReportByModelOverrides,
   formatProviderFallbackWarning,
+  type ModelMetadataFallback,
   type ProviderFallbackReport,
 } from "../core/index.js";
 
+export type SessionMode = ExtensionContext["mode"];
+
+export interface SessionUiBinding {
+  readonly hasUI: boolean;
+  readonly mode?: SessionMode;
+  readonly ui: {
+    notify(message: string, type?: "info" | "warning" | "error"): void;
+  };
+}
+
 export interface FallbackDiagnosticsOptions {
   /**
-   * Returns `true` when running in a non-interactive / non-TUI stdout environment
-   * (e.g. `--mode rpc`, `-p`, `--mode json`, `--list-models`) where writing a
-   * deduplicated summary to `stderr` is safe and will not corrupt an interactive TUI.
+   * Override non-TUI detection in tests. When omitted, uses `ctx.mode !== "tui"`
+   * once a session context is bound, falling back to `process.stdout.isTTY !== true`
+   * during early startup before `session_start` fires.
    */
   readonly isNonTui?: () => boolean;
   readonly writeStderr?: (line: string) => void;
@@ -20,14 +32,23 @@ export interface CollectUiWarningsOptions {
 }
 
 export interface FallbackDiagnosticsStore {
-  record(providerId: string, report: ProviderFallbackReport | undefined): void;
+  bindSessionUi(ctx: SessionUiBinding): void;
+  unbindSessionUi(): void;
+  suspendUiPush(): void;
+  resumeUiPush(): void;
+  recordLiveRefresh(
+    providerId: string,
+    rawFallbacks: readonly ModelMetadataFallback[],
+    overriddenFieldsByModel?: ReadonlyMap<string, readonly FallbackMetadataField[]>,
+  ): void;
   applyOverrides(
     providerId: string,
-    overriddenFieldsByModel: Readonly<Record<string, readonly FallbackMetadataField[]>> | undefined,
+    overriddenFieldsByModel: ReadonlyMap<string, readonly FallbackMetadataField[]> | undefined,
   ): void;
   clearProvider(providerId: string): void;
   clearAll(): void;
   getReports(providerIds?: readonly string[]): readonly ProviderFallbackReport[];
+  getUnobservedProviders(providerIds: readonly string[]): readonly string[];
   collectPendingUiWarnings(
     providerIds?: readonly string[],
     options?: CollectUiWarningsOptions,
@@ -37,17 +58,34 @@ export interface FallbackDiagnosticsStore {
 
 /**
  * Purely in-memory fallback diagnostics store (never writes any files to disk).
- * Deduplicates notifications by `provider + fallback signature` for both UI
- * (`ctx.ui.notify`) and non-TUI `stderr` output.
+ * Retains raw (unfiltered) fallback lists per provider so `modelOverrides` additions
+ * and removals are reflected non-destructively across offline and `304` refreshes,
+ * and pushes deduplicated warnings immediately when background refreshes finish after
+ * `session_start`.
  */
 export function createFallbackDiagnosticsStore(
   options: FallbackDiagnosticsOptions = {},
 ): FallbackDiagnosticsStore {
-  const reports = new Map<string, ProviderFallbackReport>();
+  const observedProviders = new Set<string>();
+  const rawFallbacksByProvider = new Map<string, readonly ModelMetadataFallback[]>();
+  const effectiveReports = new Map<string, ProviderFallbackReport>();
   const lastUiSignature = new Map<string, string>();
   const lastStderrSignature = new Map<string, string>();
 
-  const isNonTui = options.isNonTui ?? (() => process.stdout.isTTY !== true);
+  let boundMode: SessionMode | undefined;
+  let boundUiNotify: ((message: string, type: "warning") => void) | undefined;
+  let uiPushSuspendDepth = 0;
+
+  const isNonTui = (): boolean => {
+    if (options.isNonTui !== undefined) {
+      return options.isNonTui();
+    }
+    if (boundMode !== undefined) {
+      return boundMode !== "tui";
+    }
+    return process.stdout.isTTY !== true;
+  };
+
   const writeStderr =
     options.writeStderr ??
     ((line: string) => {
@@ -65,13 +103,39 @@ export function createFallbackDiagnosticsStore(
     writeStderr(`[pi-dynamic-models] ${formatProviderFallbackWarning(report)}`);
   };
 
+  const emitUiIfBoundAndNeeded = (report: ProviderFallbackReport): void => {
+    if (boundUiNotify === undefined || uiPushSuspendDepth > 0) {
+      return;
+    }
+    if (lastUiSignature.get(report.providerId) === report.signature) {
+      return;
+    }
+    lastUiSignature.set(report.providerId, report.signature);
+    boundUiNotify(formatProviderFallbackWarning(report), "warning");
+  };
+
+  const updateEffectiveReport = (
+    providerId: string,
+    report: ProviderFallbackReport | undefined,
+  ): void => {
+    if (report === undefined) {
+      effectiveReports.delete(providerId);
+      lastUiSignature.delete(providerId);
+      lastStderrSignature.delete(providerId);
+      return;
+    }
+    effectiveReports.set(providerId, report);
+    emitStderrIfNeeded(report);
+    emitUiIfBoundAndNeeded(report);
+  };
+
   const selectReports = (providerIds?: readonly string[]): readonly ProviderFallbackReport[] => {
     if (providerIds === undefined) {
-      return [...reports.values()];
+      return [...effectiveReports.values()];
     }
     const selected: ProviderFallbackReport[] = [];
     for (const providerId of providerIds) {
-      const report = reports.get(providerId);
+      const report = effectiveReports.get(providerId);
       if (report !== undefined) {
         selected.push(report);
       }
@@ -80,44 +144,102 @@ export function createFallbackDiagnosticsStore(
   };
 
   return {
-    record(providerId: string, report: ProviderFallbackReport | undefined): void {
-      if (report === undefined) {
-        reports.delete(providerId);
-        lastUiSignature.delete(providerId);
-        lastStderrSignature.delete(providerId);
-        return;
+    bindSessionUi(ctx: SessionUiBinding): void {
+      if (ctx.mode !== undefined) {
+        boundMode = ctx.mode;
       }
-      reports.set(providerId, report);
-      emitStderrIfNeeded(report);
+      if (ctx.hasUI) {
+        boundUiNotify = (message, type) => {
+          ctx.ui.notify(message, type);
+        };
+        // Flush any reports already recorded before session_start
+        for (const report of effectiveReports.values()) {
+          emitUiIfBoundAndNeeded(report);
+        }
+      } else {
+        boundUiNotify = undefined;
+      }
+      // If mode was just learned to be non-TUI (e.g. `-p` or `--mode rpc` on a TTY),
+      // emit any un-emitted stderr summaries now.
+      for (const report of effectiveReports.values()) {
+        emitStderrIfNeeded(report);
+      }
+    },
+
+    unbindSessionUi(): void {
+      boundMode = undefined;
+      boundUiNotify = undefined;
+      uiPushSuspendDepth = 0;
+    },
+
+    suspendUiPush(): void {
+      uiPushSuspendDepth += 1;
+    },
+
+    resumeUiPush(): void {
+      if (uiPushSuspendDepth > 0) {
+        uiPushSuspendDepth -= 1;
+      }
+      if (uiPushSuspendDepth === 0 && boundUiNotify !== undefined) {
+        for (const report of effectiveReports.values()) {
+          emitUiIfBoundAndNeeded(report);
+        }
+      }
+    },
+
+    recordLiveRefresh(
+      providerId: string,
+      rawFallbacks: readonly ModelMetadataFallback[],
+      overriddenFieldsByModel?: ReadonlyMap<string, readonly FallbackMetadataField[]>,
+    ): void {
+      observedProviders.add(providerId);
+      rawFallbacksByProvider.set(providerId, rawFallbacks);
+      const effective = deriveFallbackReportWithOverrides(
+        providerId,
+        rawFallbacks,
+        overriddenFieldsByModel,
+      );
+      updateEffectiveReport(providerId, effective);
     },
 
     applyOverrides(
       providerId: string,
-      overriddenFieldsByModel:
-        | Readonly<Record<string, readonly FallbackMetadataField[]>>
-        | undefined,
+      overriddenFieldsByModel: ReadonlyMap<string, readonly FallbackMetadataField[]> | undefined,
     ): void {
-      const existing = reports.get(providerId);
-      if (existing === undefined) {
+      const rawFallbacks = rawFallbacksByProvider.get(providerId);
+      if (rawFallbacks === undefined) {
         return;
       }
-      const updated = filterReportByModelOverrides(existing, overriddenFieldsByModel);
-      this.record(providerId, updated);
+      const effective = deriveFallbackReportWithOverrides(
+        providerId,
+        rawFallbacks,
+        overriddenFieldsByModel,
+      );
+      updateEffectiveReport(providerId, effective);
     },
 
     clearProvider(providerId: string): void {
-      reports.delete(providerId);
+      observedProviders.delete(providerId);
+      rawFallbacksByProvider.delete(providerId);
+      effectiveReports.delete(providerId);
       lastUiSignature.delete(providerId);
       lastStderrSignature.delete(providerId);
     },
 
     clearAll(): void {
-      reports.clear();
+      observedProviders.clear();
+      rawFallbacksByProvider.clear();
+      effectiveReports.clear();
       lastUiSignature.clear();
       lastStderrSignature.clear();
+      this.unbindSessionUi();
     },
 
     getReports: selectReports,
+
+    getUnobservedProviders(providerIds: readonly string[]): readonly string[] {
+      return providerIds.filter((id) => !observedProviders.has(id));
+    },
 
     collectPendingUiWarnings(
       providerIds?: readonly string[],
