@@ -1,0 +1,490 @@
+{
+  "provider": "magpie",
+  "request": {
+    "method": "GET",
+    "url": "https://magpie.example.com/v1/models",
+    "headers": {
+      "accept": "application/json",
+      "authorization": "Bearer <REDACTED>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "private, no-cache",
+      "etag": "W/\"ml-d7b9cac82954ee99919ea2a3-gzip\""
+    },
+    "body": {
+      "data": [
+        {
+          "context_length": 160000,
+          "context_window": 160000,
+          "created": 0,
+          "created_at": "2025-01-01T00:00:00Z",
+          "display_name": "Big Pickle",
+          "id": "opencode-zen/big-pickle",
+          "max_input_tokens": 160000,
+          "max_output_tokens": 32000,
+          "modalities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "object": "model",
+          "owned_by": "opencode-zen",
+          "pricing": {
+            "completion": "0",
+            "prompt": "0"
+          },
+          "reasoning": true,
+          "reasoning_levels": [],
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "reasoning"
+          ],
+          "supported_reasoning_levels": [],
+          "tool_call": true,
+          "type": "model"
+        },
+        {
+          "context_length": 200000,
+          "context_window": 200000,
+          "created": 0,
+          "created_at": "2025-01-01T00:00:00Z",
+          "display_name": "MiMo-V2.6-Flash Free",
+          "id": "opencode-zen/mimo-v2.6-flash-free",
+          "max_input_tokens": 200000,
+          "max_output_tokens": 32000,
+          "modalities": {
+            "input": [
+              "text",
+              "image",
+              "audio",
+              "video"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "object": "model",
+          "owned_by": "opencode-zen",
+          "pricing": {
+            "completion": "0",
+            "prompt": "0"
+          },
+          "reasoning": true,
+          "reasoning_levels": [],
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "reasoning"
+          ],
+          "supported_reasoning_levels": [],
+          "tool_call": true,
+          "type": "model"
+        },
+        {
+          "context_length": 200000,
+          "context_window": 200000,
+          "created": 0,
+          "created_at": "2025-01-01T00:00:00Z",
+          "display_name": "DeepSeek V4.1 Flash Free",
+          "id": "opencode-zen/deepseek-v4.1-flash-free",
+          "max_input_tokens": 200000,
+          "max_output_tokens": 32000,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "object": "model",
+          "owned_by": "opencode-zen",
+          "pricing": {
+            "completion": "0",
+            "prompt": "0"
+          },
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ],
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "reasoning"
+          ],
+          "supported_reasoning_levels": [
+            {
+              "effort": "low"
+            },
+            {
+              "effort": "high"
+            },
+            {
+              "effort": "max"
+            }
+          ],
+          "tool_call": true,
+          "type": "model"
+        },
+        {
+          "context_length": 262144,
+          "context_window": 262144,
+          "created": 0,
+          "created_at": "2025-01-01T00:00:00Z",
+          "display_name": "Iceman Free",
+          "id": "opencode-zen/iceman-free",
+          "max_input_tokens": 262144,
+          "max_output_tokens": 131072,
+          "modalities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "object": "model",
+          "owned_by": "opencode-zen",
+          "pricing": {
+            "completion": "0",
+            "prompt": "0"
+          },
+          "reasoning": true,
+          "reasoning_levels": [],
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "reasoning"
+          ],
+          "supported_reasoning_levels": [],
+          "tool_call": true,
+          "type": "model"
+        },
+        {
+          "context_length": 1048576,
+          "context_window": 1048576,
+          "created": 0,
+          "created_at": "2025-01-01T00:00:00Z",
+          "display_name": "Nemotron 3.5 Super VL Free",
+          "id": "opencode-zen/nemotron-3.5-super-vl-free",
+          "max_input_tokens": 1048576,
+          "max_output_tokens": 131072,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "object": "model",
+          "owned_by": "opencode-zen",
+          "pricing": {
+            "completion": "0",
+            "prompt": "0"
+          },
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "reasoning"
+          ],
+          "supported_reasoning_levels": [
+            {
+              "effort": "none"
+            },
+            {
+              "effort": "minimal"
+            },
+            {
+              "effort": "low"
+            },
+            {
+              "effort": "medium"
+            },
+            {
+              "effort": "high"
+            },
+            {
+              "effort": "xhigh"
+            }
+          ],
+          "tool_call": true,
+          "type": "model"
+        },
+        {
+          "context_length": 262144,
+          "context_window": 262144,
+          "created": 0,
+          "created_at": "2025-01-01T00:00:00Z",
+          "display_name": "Nemotron 3.5 Lightning Free",
+          "id": "opencode-zen/nemotron-3.5-lightning-free",
+          "max_input_tokens": 262144,
+          "max_output_tokens": 262144,
+          "modalities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "object": "model",
+          "owned_by": "opencode-zen",
+          "pricing": {
+            "completion": "0",
+            "prompt": "0"
+          },
+          "reasoning": true,
+          "reasoning_levels": [],
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "reasoning"
+          ],
+          "supported_reasoning_levels": [],
+          "tool_call": true,
+          "type": "model"
+        },
+        {
+          "context_length": 983040,
+          "context_window": 983040,
+          "created": 0,
+          "created_at": "2025-01-01T00:00:00Z",
+          "display_name": "Hy4 flash Free",
+          "id": "opencode-zen/hy4-flash-free",
+          "max_input_tokens": 983040,
+          "max_output_tokens": 65536,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "object": "model",
+          "owned_by": "opencode-zen",
+          "pricing": {
+            "completion": "0",
+            "prompt": "0"
+          },
+          "reasoning": true,
+          "reasoning_levels": [
+            "none",
+            "high"
+          ],
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "reasoning"
+          ],
+          "supported_reasoning_levels": [
+            {
+              "effort": "none"
+            },
+            {
+              "effort": "high"
+            }
+          ],
+          "tool_call": true,
+          "type": "model"
+        },
+        {
+          "context_length": 4194304,
+          "context_window": 4194304,
+          "created": 0,
+          "created_at": "2025-01-01T00:00:00Z",
+          "display_name": "SubQ Savant 1.4 Free",
+          "id": "opencode-zen/subq-savant-1.4-free",
+          "max_input_tokens": 4194304,
+          "max_output_tokens": 4194304,
+          "modalities": {
+            "input": [
+              "text",
+              "image",
+              "pdf"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "object": "model",
+          "owned_by": "opencode-zen",
+          "pricing": {
+            "completion": "0",
+            "prompt": "0"
+          },
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ],
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "reasoning"
+          ],
+          "supported_reasoning_levels": [
+            {
+              "effort": "low"
+            },
+            {
+              "effort": "high"
+            },
+            {
+              "effort": "max"
+            }
+          ],
+          "tool_call": true,
+          "type": "model"
+        },
+        {
+          "context_length": 1048576,
+          "context_window": 1048576,
+          "created": 0,
+          "created_at": "2025-01-01T00:00:00Z",
+          "display_name": "Muse Ember 1.1 Free",
+          "id": "opencode-zen/muse-ember-1.1-free",
+          "max_input_tokens": 1048576,
+          "max_output_tokens": 270000,
+          "modalities": {
+            "input": [
+              "text",
+              "image",
+              "video",
+              "pdf"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "object": "model",
+          "owned_by": "opencode-zen",
+          "pricing": {
+            "completion": "0",
+            "prompt": "0"
+          },
+          "reasoning": true,
+          "reasoning_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "reasoning"
+          ],
+          "supported_reasoning_levels": [
+            {
+              "effort": "minimal"
+            },
+            {
+              "effort": "low"
+            },
+            {
+              "effort": "medium"
+            },
+            {
+              "effort": "high"
+            },
+            {
+              "effort": "xhigh"
+            },
+            {
+              "effort": "max"
+            }
+          ],
+          "tool_call": true,
+          "type": "model"
+        },
+        {
+          "context_length": 262144,
+          "context_window": 262144,
+          "created": 0,
+          "created_at": "2025-01-01T00:00:00Z",
+          "display_name": "Flint 1.1 Free",
+          "id": "opencode-zen/flint-v1.1-free",
+          "max_input_tokens": 262144,
+          "max_output_tokens": 262144,
+          "modalities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "object": "model",
+          "owned_by": "opencode-zen",
+          "pricing": {
+            "completion": "0",
+            "prompt": "0"
+          },
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "reasoning"
+          ],
+          "supported_reasoning_levels": [
+            {
+              "effort": "low"
+            },
+            {
+              "effort": "medium"
+            },
+            {
+              "effort": "high"
+            },
+            {
+              "effort": "xhigh"
+            },
+            {
+              "effort": "max"
+            }
+          ],
+          "tool_call": true,
+          "type": "model"
+        }
+      ],
+      "first_id": "opencode-zen/big-pickle",
+      "has_more": false,
+      "last_id": "opencode-zen/flint-v1.1-free",
+      "object": "list"
+    }
+  }
+}
